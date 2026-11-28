@@ -158,9 +158,8 @@ func TestDecoderDropsRepeatedFrame(t *testing.T) {
 
 // TestDecoderCorruptLastFlag: a frame number that decodes with the
 // last-frame bit set but out of sequence (00bc read as f0bc on air) neither
-// ends the stream nor reaches the callback with the bit set, so a stream
-// built from the callbacks isn't cut short. A genuine last frame still ends
-// it.
+// ends the stream nor reaches the callback, so a stream built from the
+// callbacks isn't cut short. A genuine last frame still ends it.
 func TestDecoderCorruptLastFlag(t *testing.T) {
 	a := streamLSF(t, "W2JJT")
 	var ev []streamEvent
@@ -177,7 +176,7 @@ func TestDecoderCorruptLastFlag(t *testing.T) {
 	}
 	want := []streamEvent{
 		{kind: "frame", fn: 0xba}, {kind: "frame", fn: 0xbb},
-		{kind: "frame", fn: 0x70bc}, // flag cleared, not an end
+		// 0x70bc out of sequence, and nothing follows on from it: dropped
 		{kind: "frame", fn: 0xbd},
 		{kind: "frame", fn: 0xbe | 0x8000}, {kind: "end", fn: 0xbe | 0x8000},
 	}
@@ -198,5 +197,69 @@ func TestDecoderLICHStartedStreamEnds(t *testing.T) {
 	d.DecodeFrame(EOTMarker, nil)
 	if n := len(ev); n == 0 || ev[n-1].kind != "end" || ev[n-1].fn != 28|0x8000 {
 		t.Errorf("events %+v, want an end at frame %04x last", ev, 28|0x8000)
+	}
+}
+
+// TestDecoderSyncLost: an MMDVM board reports losing the signal, rather
+// than the decoder timing out (its timeout counts frames, and none come).
+// A stream that got no further than its LSF, as with a false LSF decoded
+// from noise, ends as lost; so does one partway through; and the decoder is
+// ready for the next LSF.
+func TestDecoderSyncLost(t *testing.T) {
+	a, b := streamLSF(t, "W2JJT"), streamLSF(t, "N1ADJ")
+	var ev []streamEvent
+	d := recordingDecoder(&ev)
+	d.DecodeFrame(SyncLost, nil) // nothing in progress: nothing happens
+
+	d.DecodeFrame(LSFSync, encodeSoftBits(t, a.ToBytes(), LSFPuncturePattern, LSFFinalBit))
+	d.DecodeFrame(SyncLost, nil)
+	d.DecodeFrame(LSFSync, encodeSoftBits(t, b.ToBytes(), LSFPuncturePattern, LSFFinalBit))
+	d.DecodeFrame(StreamSync, encodeStreamFrame(t, b, 0))
+	d.DecodeFrame(StreamSync, encodeStreamFrame(t, b, 1))
+	d.DecodeFrame(SyncLost, nil)
+
+	want := []streamEvent{
+		{"end", "W2JJT", ev[0].sid, 0},
+		{"frame", "N1ADJ", ev[1].sid, 0},
+		{"frame", "N1ADJ", ev[1].sid, 1},
+		{"end", "N1ADJ", ev[1].sid, 1},
+	}
+	if !slices.Equal(ev, want) {
+		t.Errorf("events\n%v, want\n%v", ev, want)
+	}
+	if d.syncedType != 0 {
+		t.Errorf("still synced to %04x after SyncLost", d.syncedType)
+	}
+}
+
+// TestDecoderDropsStrayFrames: the frames an MMDVM board sends while coasting
+// after the signal goes have random numbers. None reaches the callback, and
+// the stream ends at the last real frame. A real switch to a new count
+// (two frames in a row from it) still gets through.
+func TestDecoderDropsStrayFrames(t *testing.T) {
+	a := streamLSF(t, "N1ADJ")
+	var ev []streamEvent
+	d := recordingDecoder(&ev)
+	d.DecodeFrame(LSFSync, encodeSoftBits(t, a.ToBytes(), LSFPuncturePattern, LSFFinalBit))
+	for _, fn := range []uint16{0x7b, 0x7c, 0x0b36, 0x6b97, 0x7502} { // seen on air
+		d.DecodeFrame(StreamSync, encodeStreamFrame(t, a, fn))
+	}
+	d.DecodeFrame(SyncLost, nil)
+	d.DecodeFrame(LSFSync, encodeSoftBits(t, a.ToBytes(), LSFPuncturePattern, LSFFinalBit))
+	for _, fn := range []uint16{0, 1, 0x300, 0x301, 0x302} {
+		d.DecodeFrame(StreamSync, encodeStreamFrame(t, a, fn))
+	}
+	var got []uint16
+	for _, e := range ev {
+		switch e.kind {
+		case "frame":
+			got = append(got, e.fn)
+		case "end":
+			got = append(got, 0xeeee)
+		}
+	}
+	want := []uint16{0x7b, 0x7c, 0xeeee, 0, 1, 0x300, 0x301, 0x302}
+	if !slices.Equal(got, want) {
+		t.Errorf("frames %04x, want %04x", got, want)
 	}
 }

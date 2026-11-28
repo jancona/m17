@@ -12,6 +12,12 @@ const (
 	PacketSync = uint16(0x75FF)
 	BERTSync   = uint16(0xDF55)
 	EOTMarker  = uint16(0x555D)
+	// SyncLost is not a sync word: a modem that finds frames itself (an
+	// MMDVM board) passes it to DecodeFrame when it reports losing the
+	// signal. It ends a stream or packet in progress as the sync timeout
+	// would. The timeout counts frames, so it never runs out on such a
+	// modem once the frames stop.
+	SyncLost = uint16(0x0000)
 )
 
 var (
@@ -45,6 +51,7 @@ type Decoder struct {
 	lsfBytes     []byte
 	errors       int
 	bits         int
+	pending      *streamFrame // an out-of-sequence frame, held (see DecodeFrame)
 }
 
 // 8 preamble symbols, 8 for the syncword, and 960 for the payload.
@@ -147,14 +154,12 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 		}
 
 	case typ == StreamSync:
-		var lich []byte
-		var lichCnt byte
-		var e int
-		var fn uint16
-		d.frameData, lich, fn, lichCnt, e = d.decodeStreamFrame(softBits)
+		var f streamFrame
+		f.data, f.lich, f.fn, f.lichCnt, f.e = d.decodeStreamFrame(softBits)
 		// Frame numbers count up by one per frame, modulo 0x8000. Only a
 		// repeat of the last frame is dropped: the same frame detected twice.
-		// Anything else is passed on, in sequence or not. A gateway or
+		// Anything else is passed on, in sequence or not (but see below for
+		// how one out of sequence is confirmed first). A gateway or
 		// repeater that switches streams without sending a new LSF restarts
 		// the count, and dropping lower numbers would lose the new caller's
 		// audio until the count caught up, after a long stream the whole over.
@@ -162,60 +167,36 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 		// If the stream did change, the LICH reassembly may mix chunks of the
 		// two LSFs. That LSF fails its CRC and is discarded, and the next six
 		// frames rebuild the new one.
-		fn7 := fn & 0x7fff
+		//
+		// But a frame decoded from noise (a board coasting for a few frames
+		// after the signal went, a false sync) has a random number too. So a
+		// frame more than a second's worth out of sequence is held until the
+		// next one follows on from it: a real switch costs one frame's delay,
+		// and a lone stray is dropped. (Seen: a radio switched off mid-over
+		// was followed by frames 0b36, 6b97 and 7502, and the stream "ended"
+		// at frame 7502, 20 minutes long.)
+		fn7 := f.fn & 0x7fff
 		if fn7 == d.lastStreamFN {
 			break
 		}
-		d.errors += e
-		d.bits += 272
-		if d.lichParts != 0x3F && lichCnt < 6 { //6 chunks = 0b111111
-			//reconstruct LSF chunk by chunk
-			copy(d.lsfBytes[lichCnt*5:lichCnt*5+5], lich)
-			d.lichParts |= (1 << lichCnt)
-			if d.lichParts == 0x3F {
-				d.lichParts = 0
-				lsfB := NewLSFFromBytes(d.lsfBytes)
-				if lsfB.CheckCRC() {
-					d.lichLSF(lsfB, e)
-				} else {
-					log.Printf("[DEBUG] Stream LSF CRC error: %v", lsfB)
-				}
+		if d.inSequence(fn7) {
+			d.pending = nil
+			d.streamFrame(f)
+			break
+		}
+		if p := d.pending; p != nil && fn7 == (p.fn+1)&0x7fff {
+			d.pending = nil
+			d.streamFrame(*p)
+			if d.syncedType == StreamSync { // p could have ended the stream
+				d.streamFrame(f)
 			}
+			break
 		}
-		// log.Printf("[DEBUG] Received stream frame: FN:%04X, LICH_CNT:%d, e: %d, BER: %1.1f", fn, lichCnt, e, float64(e)/2.72)
-		// The last-frame flag is a single bit inside the convolutionally
-		// coded payload, so a Viterbi failure can set it and end the over
-		// early — after which the decoder resets and the gateway stops
-		// forwarding until the operator re-keys. Honour it only on a
-		// plausibly sequential frame: a burst large enough to flip bit 15
-		// will usually disturb its neighbours too, and so fail this check.
-		//
-		// Rejecting a genuine last frame here is cheap: the transmitter
-		// sends an EOT marker immediately afterwards, and that path (below)
-		// terminates the stream. This only gives up the fast path, not the
-		// reliable one.
-		lastFrame := fn&0x8000 == 0x8000 && fn7 == (d.lastStreamFN+1)&0x7fff
-		if !lastFrame {
-			// Clear a last-frame flag rejected above before passing the frame
-			// on, or whoever builds a stream from it (the gateway, for the
-			// reflector and the duplex relay) ends the stream there anyway.
-			// Seen on air as 00bb, f0bc, 00bd: the reflector got two streams.
-			fn = fn7
+		if d.gotLSF { // else it's most likely noise, and there's a lot of it
+			log.Printf("[DEBUG] Holding stream frame %04x: out of sequence after %04x", f.fn, d.lastStreamFN)
 		}
-		if d.gotLSF {
-			d.streamFN = fn
-			d.receivedRFStream(*d.lsf, d.frameData, d.streamID, d.streamFN, float64(d.errors)/float64(d.bits)*100)
-			d.timeoutCnt = 0
-			if lastFrame {
-				log.Printf("[DEBUG] Last frame for RF voice stream %04x", d.streamID)
-				d.receivedRFStreamEOT(*d.lsf, d.streamID, d.streamFN, float64(d.errors)/float64(d.bits)*100)
-			}
-		}
-		if lastFrame {
-			d.reset()
-		} else {
-			d.lastStreamFN = fn
-		}
+		f.fn = fn7 // a follow-on frame is matched by number only
+		d.pending = &f
 	case typ == EOTMarker && d.syncedType == StreamSync:
 		if d.gotLSF {
 			// If this was already done above, gotLSF will be false
@@ -228,14 +209,92 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 	//RX sync timeout
 	if d.syncedType != 0 {
 		d.timeoutCnt++
-		if d.timeoutCnt > 960*2 {
-			if d.syncedType == StreamSync && d.gotLSF && d.lastStreamFN&0x8000 != 0x8000 {
+		if typ == SyncLost || d.timeoutCnt > 960*2 {
+			// A stream whose last frame arrived was reset then, so one still
+			// synced here never got it, even if no frame came after its LSF
+			// (lastStreamFN is then 0xffff, as if it ended: it used to be
+			// left open, and the gateway with it).
+			if d.syncedType == StreamSync && d.gotLSF {
 				// If we timed out of a voice stream without a last frame, send the Voice End here
 				log.Printf("[DEBUG] Timed out RF voice stream %04x", d.streamID)
 				d.receivedRFStreamEOT(*d.lsf, d.streamID, d.streamFN, float64(d.errors)/float64(d.bits)*100)
 			}
 			d.reset()
 		}
+	}
+}
+
+// streamFrame is one decoded stream frame.
+type streamFrame struct {
+	data    []byte
+	lich    []byte
+	fn      uint16
+	lichCnt byte
+	e       int
+}
+
+// inSequence reports whether a frame number follows the last one, allowing a
+// second's worth of frames missed. After an LSF (no frame yet) it allows the
+// same from frame 0.
+func (d *Decoder) inSequence(fn7 uint16) bool {
+	next := (d.lastStreamFN + 1) & 0x7fff
+	return (fn7-next)&0x7fff < 25
+}
+
+// streamFrame takes in a stream frame accepted as part of the stream.
+func (d *Decoder) streamFrame(f streamFrame) {
+	d.frameData = f.data
+	lich, fn, lichCnt, e := f.lich, f.fn, f.lichCnt, f.e
+	fn7 := fn & 0x7fff
+	d.errors += e
+	d.bits += 272
+	if d.lichParts != 0x3F && lichCnt < 6 { //6 chunks = 0b111111
+		//reconstruct LSF chunk by chunk
+		copy(d.lsfBytes[lichCnt*5:lichCnt*5+5], lich)
+		d.lichParts |= (1 << lichCnt)
+		if d.lichParts == 0x3F {
+			d.lichParts = 0
+			lsfB := NewLSFFromBytes(d.lsfBytes)
+			if lsfB.CheckCRC() {
+				d.lichLSF(lsfB, e)
+			} else {
+				log.Printf("[DEBUG] Stream LSF CRC error: %v", lsfB)
+			}
+		}
+	}
+	// log.Printf("[DEBUG] Received stream frame: FN:%04X, LICH_CNT:%d, e: %d, BER: %1.1f", fn, lichCnt, e, float64(e)/2.72)
+	// The last-frame flag is a single bit inside the convolutionally
+	// coded payload, so a Viterbi failure can set it and end the over
+	// early — after which the decoder resets and the gateway stops
+	// forwarding until the operator re-keys. Honour it only on a
+	// plausibly sequential frame: a burst large enough to flip bit 15
+	// will usually disturb its neighbours too, and so fail this check.
+	//
+	// Rejecting a genuine last frame here is cheap: the transmitter
+	// sends an EOT marker immediately afterwards, and that path (below)
+	// terminates the stream. This only gives up the fast path, not the
+	// reliable one.
+	lastFrame := fn&0x8000 == 0x8000 && fn7 == (d.lastStreamFN+1)&0x7fff
+	if !lastFrame {
+		// Clear a last-frame flag rejected above before passing the frame
+		// on, or whoever builds a stream from it (the gateway, for the
+		// reflector and the duplex relay) ends the stream there anyway.
+		// Seen on air as 00bb, f0bc, 00bd: the reflector got two streams.
+		fn = fn7
+	}
+	if d.gotLSF {
+		d.streamFN = fn
+		d.receivedRFStream(*d.lsf, d.frameData, d.streamID, d.streamFN, float64(d.errors)/float64(d.bits)*100)
+		d.timeoutCnt = 0
+		if lastFrame {
+			log.Printf("[DEBUG] Last frame for RF voice stream %04x", d.streamID)
+			d.receivedRFStreamEOT(*d.lsf, d.streamID, d.streamFN, float64(d.errors)/float64(d.bits)*100)
+		}
+	}
+	if lastFrame {
+		d.reset()
+	} else {
+		d.lastStreamFN = fn
 	}
 }
 
@@ -409,4 +468,5 @@ func (d *Decoder) reset() {
 	d.lichParts = 0
 	d.errors = 0
 	d.bits = 0
+	d.pending = nil
 }
