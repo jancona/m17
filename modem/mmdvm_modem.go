@@ -373,23 +373,28 @@ func (m *MMDVM) modemReceive() {
 			// log.Printf("[DEBUG] modemReceive getReponse(): %x", responseType)
 			switch responseType {
 			case mmdvmM17LinkSetup:
-				log.Printf("[DEBUG] Received M17 LSF: [% 02x]", buf)
+				// log.Printf("[DEBUG] Received M17 LSF: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.LSFSync, sb)
 			case mmdvmM17Stream:
-				log.Printf("[DEBUG] Received M17 Stream frame: [% 02x]", buf)
+				// log.Printf("[DEBUG] Received M17 Stream frame: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.StreamSync, sb)
 			case mmdvmM17Packet:
-				log.Printf("[DEBUG] Received M17 Packet frame: [% 02x]", buf)
+				// log.Printf("[DEBUG] Received M17 Packet frame: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.PacketSync, sb)
 			case mmdvmM17EOT:
-				log.Printf("[DEBUG] Received M17 EOT: [% 02x]", buf)
+				// log.Printf("[DEBUG] Received M17 EOT: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.EOTMarker, sb)
 			case mmdvmM17Lost:
 				// log.Printf("[DEBUG] Received M17 Lost: [% 02x]", buf)
+				// The board lost the signal without an EOT. Without this
+				// a stream whose frames stop (a false LSF from noise, a
+				// station that fades) never ends: the decoder's timeout
+				// counts frames, and none come.
+				m.frameSink(m17.SyncLost, nil)
 			case mmdvmGetStatus:
 				// log.Printf("[DEBUG] Received Get Status: [% 02x]", buf)
 				switch m.protocolVersion {
