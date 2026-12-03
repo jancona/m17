@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"time"
 )
 
@@ -423,6 +422,15 @@ func (v *ViterbiDecoder) DecodePunctured(puncturedSoftBits []SoftBit, puncturePa
 func (v *ViterbiDecoder) decode(softBits []SoftBit) ([]byte, uint32) {
 	// log.Printf("[DEBUG] decode() len(softBits): %d, softBits: %#v", len(softBits), softBits)
 	v.Init(len(softBits))
+	// The encoder starts in state 0 (four leading zero bits, as
+	// ConvolutionalEncode does). Paths from any other state are not
+	// codewords, so they start with a prohibitive metric. Leaving them at 0
+	// lets the decoder pick a path whose first four bits are not zero, which
+	// can be strictly worse than the transmitted path once those bits are
+	// forced to zero.
+	for s := 1; s < ConvolutionStates; s++ {
+		v.prevMetrics[s] = startPenalty
+	}
 	pos := 0
 	for i := 0; i < len(softBits); i += 2 {
 		sb0 := softBits[i]
@@ -436,6 +444,11 @@ func (v *ViterbiDecoder) decode(softBits []SoftBit) ([]byte, uint32) {
 	// log.Printf("[DEBUG] decode() return len(out): %d, out: %#v, e: %d", len(out), out, e)
 	return out, e
 }
+
+// startPenalty is the initial metric of the states the encoder cannot start
+// in. It dwarfs any real path metric (at most 0x1FFFE per decoded bit, about
+// 32 million for an LSF) yet leaves headroom against uint32 overflow.
+const startPenalty = 1 << 30
 
 func (v *ViterbiDecoder) decodeBit(sb0, sb1 SoftBit, pos int) {
 	for i := 0; i < ConvolutionStates/2; i++ {
@@ -504,5 +517,7 @@ func (v *ViterbiDecoder) chainback(pos, l int) ([]byte, uint32) {
 		}
 	}
 
-	return out, slices.Min(v.prevMetrics)
+	// The path traced back ends in state 0 (the four flush bits), so its
+	// metric is state 0's, not the smallest of all states.
+	return out, v.prevMetrics[0]
 }
