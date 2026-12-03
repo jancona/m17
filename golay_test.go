@@ -470,11 +470,15 @@ func TestHardDecode24(t *testing.T) {
 		t.Errorf("HardDecode24 with 1 error = %04X, expected %04X", decoded, data)
 	}
 
-	// Test with too many errors (should fail)
-	heavilyCorrupted := codeword ^ 0x1F1F1F // Many bit errors
-	_, err = HardDecode24(heavilyCorrupted)
-	if err == nil {
-		t.Error("Expected HardDecode24 to fail with many errors")
+	// Test with 4 errors (detectable, not correctable: should fail).
+	// Note that heavier corruption is not reliably detectable: about 57% of
+	// all 24-bit words lie within distance 3 of some codeword, so e.g.
+	// codeword^0x1F1F1F (15 errors) correctly decodes to 0xC8F, the codeword
+	// 3 bits away.
+	for _, e := range []uint32{0x00000F, 0x101011, 0xF00000} {
+		if d, err := HardDecode24(codeword ^ e); err == nil {
+			t.Errorf("HardDecode24 with 4 errors %06X: got %03X, expected an error", e, d)
+		}
 	}
 }
 

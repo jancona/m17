@@ -378,20 +378,15 @@ func EncodeLICH(inp []uint8) []byte {
 	return outp
 }
 
-// HardDecode24 performs hard-decision decoding of a Golay(24,12) codeword
-// This is a simpler version that works with hard bits (0 or 1)
+// HardDecode24 performs hard-decision decoding of a Golay(24,12) codeword.
+// It corrects any pattern of up to 3 bit errors and returns an error when the
+// received word is not within distance 3 of any codeword (e.g. 4 errors).
 func HardDecode24(codeword uint32) (uint16, error) {
-	// First check if it's a valid codeword
-	data := uint16((codeword >> 12) & 0xFFF)
-	expectedCodeword := Encode24(data)
-
-	// Calculate Hamming distance
-	hammingDistance := CalculateHammingDistance(codeword, expectedCodeword)
-
-	// If the distance is too large, don't even try soft decoding
-	if hammingDistance > 6 { // More than 6 errors is definitely uncorrectable
-		return 0, fmt.Errorf("uncorrectable errors detected")
-	}
+	// Note: there must be no pre-filter on the distance between the received
+	// word and Encode24(received data bits). That distance is the weight of
+	// the syndrome, not the number of errors: a single flipped data bit
+	// changes 7 check bits, so it is 8 from its own re-encoding even though
+	// it is only 1 from the transmitted codeword.
 
 	// Convert to soft bits
 	var softBits [24]SoftBit
