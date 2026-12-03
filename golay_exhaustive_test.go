@@ -2,6 +2,7 @@ package m17
 
 import (
 	"math/bits"
+	"math/rand/v2"
 	"os"
 	"testing"
 )
@@ -245,29 +246,93 @@ func TestDecodeLICHErrors(t *testing.T) {
 	}
 }
 
-// TestSoftDecode24Erasures checks that true erasures (SoftErasure) combined
-// with flips still decode to the transmitted word when the total is within
-// the code's correction radius.
+// TestSoftDecode24Erasures checks the soft decoder's guarantee: f flipped
+// bits and e erasures (SoftErasure) decode to the transmitted word whenever
+// 2f+e < 8, the code's minimum distance. A hard decoder only manages f+e <= 3.
+// Every (f, e) combination is covered, at random positions and data words.
 func TestSoftDecode24Erasures(t *testing.T) {
-	// SoftDecode24 slices soft bits at SoftThreshold before decoding, so an
-	// erasure costs at most one bit error; up to 3 erasures must decode.
-	var pats []uint32
-	for w := 1; w <= 3; w++ {
-		pats = append(pats, golayErrorPatterns(w)...)
+	r := rand.New(rand.NewPCG(1, 2))
+	trials := 200000
+	if testing.Short() {
+		trials = 20000
 	}
-	for _, d := range []uint16{0x000, 0xfff, 0x123, 0xa5c, 0xd78} {
-		cw := Encode24(d)
-		for _, e := range pats {
-			s := hardToSoft24(cw)
-			// erase every bit in e
-			for b := 0; b < 24; b++ {
-				if (e>>(23-b))&1 != 0 {
-					s[b] = SoftErasure
-				}
+	type fe struct{ f, e int }
+	var combos []fe
+	for f := 0; f <= 3; f++ {
+		for e := 0; 2*f+e < 8; e++ {
+			combos = append(combos, fe{f, e})
+		}
+	}
+	fails := map[fe]int{}
+	for n := range trials {
+		c := combos[n%len(combos)]
+		d := uint16(r.IntN(4096))
+		s := hardToSoft24(Encode24(d))
+		pos := r.Perm(24)
+		for _, b := range pos[:c.f] {
+			s[b] ^= SoftOne
+		}
+		for _, b := range pos[c.f : c.f+c.e] {
+			s[b] = SoftErasure
+		}
+		if got := SoftDecode24(s); got != d {
+			if fails[c] == 0 {
+				t.Errorf("%d flips at %v, %d erasures at %v: data %03x decoded as %03x",
+					c.f, pos[:c.f], c.e, pos[c.f:c.f+c.e], d, got)
 			}
-			if got := SoftDecode24(s); got != d {
-				t.Errorf("data %03x erasures %06x: got %03x", d, e, got)
+			fails[c]++
+		}
+	}
+	if len(fails) != 0 {
+		t.Errorf("failures by (flips, erasures): %v", fails)
+	}
+}
+
+// TestSoftDecode24BeyondRadius: a word with 4 full bit errors is reported,
+// never decoded to the codeword it is equally near, even when the other bits
+// are off full scale (by up to a sixteenth of full scale).
+func TestSoftDecode24BeyondRadius(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	for range 20000 {
+		d := uint16(r.IntN(4096))
+		s := hardToSoft24(Encode24(d))
+		pos := r.Perm(24)
+		for _, b := range pos[:4] {
+			s[b] ^= SoftOne
+		}
+		// Nudge the rest a little toward the wrong side, as real soft
+		// values are rarely exactly 0 or 0xFFFF.
+		for _, b := range pos[4:] {
+			if s[b] == SoftOne {
+				s[b] -= SoftBit(r.IntN(0x1000))
+			} else {
+				s[b] += SoftBit(r.IntN(0x1000))
 			}
+		}
+		if got := SoftDecode24(s); got != 0xFFFF {
+			t.Fatalf("4 errors at %v on %03x: decoded as %03x, want failure", pos[:4], d, got)
+		}
+	}
+}
+
+// TestGolayDecodeMatrix: decodeMatrix is the transpose of encodeMatrix, and
+// encodeMatrix times its transpose is the identity, which the syndrome
+// decoder relies on.
+func TestGolayDecodeMatrix(t *testing.T) {
+	for i := range 12 {
+		for j := range 12 {
+			if (decodeMatrix[i]>>j)&1 != (encodeMatrix[j]>>i)&1 {
+				t.Fatalf("decodeMatrix[%d] bit %d is not encodeMatrix[%d] bit %d", i, j, j, i)
+			}
+		}
+		var row uint16
+		for k := range 12 {
+			if encodeMatrix[i]&(1<<k) != 0 {
+				row ^= decodeMatrix[k]
+			}
+		}
+		if row != 1<<i {
+			t.Fatalf("row %d of B·Bᵀ is %03x, want %03x", i, row, 1<<i)
 		}
 	}
 }

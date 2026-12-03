@@ -223,8 +223,10 @@ func TestGolaySoftDecodeErasedParity3(t *testing.T) {
 	testGolayErrorCorrection(t, 0, 11, 3, 1.5, true, "ErasedParity3")
 }
 
+// Seven bits just across the threshold (soft distance 3.5 bit errors):
+// beyond hard decoding, but within reach of soft decoding.
 func TestGolaySoftDecodeErasedParity3_5(t *testing.T) {
-	testGolayErrorCorrection(t, 0, 11, 7, 3.5, false, "ErasedParity3_5")
+	testGolayErrorCorrection(t, 0, 11, 7, 3.5, true, "ErasedParity3_5")
 }
 
 // func TestGolaySoftDecodeFlippedParity4(t *testing.T) {
@@ -270,7 +272,7 @@ func TestGolaySoftDecodeErasedParity3_5(t *testing.T) {
 // }
 
 func TestGolaySoftDecodeErasedParity5(t *testing.T) {
-	testGolayErrorCorrection(t, 0, 11, 5, 2.5, false, "ErasedParity5")
+	testGolayErrorCorrection(t, 0, 11, 5, 2.5, true, "ErasedParity5")
 }
 
 func TestGolaySoftDecodeFlippedParity5(t *testing.T) {
@@ -301,9 +303,9 @@ func TestGolaySoftDecodeErasedData3(t *testing.T) {
 	testGolayErrorCorrection(t, 12, 23, 3, 1.5, true, "ErasedData3")
 }
 
-// func TestGolaySoftDecodeErasedData3_5(t *testing.T) {
-// 	testGolayErrorCorrection(t, 12, 23, 7, 3.5, true, "ErasedData3_5")
-// }
+func TestGolaySoftDecodeErasedData3_5(t *testing.T) {
+	testGolayErrorCorrection(t, 12, 23, 7, 3.5, true, "ErasedData3_5")
+}
 
 // func TestGolaySoftDecodeFlippedData4(t *testing.T) {
 // 	var vector [24]SoftBit
@@ -347,9 +349,9 @@ func TestGolaySoftDecodeErasedData3(t *testing.T) {
 // 	}
 // }
 
-// func TestGolaySoftDecodeErasedData5(t *testing.T) {
-// 	testGolayErrorCorrection(t, 12, 23, 5, 2.5, true, "ErasedData5")
-// }
+func TestGolaySoftDecodeErasedData5(t *testing.T) {
+	testGolayErrorCorrection(t, 12, 23, 5, 2.5, true, "ErasedData5")
+}
 
 func TestGolaySoftDecodeFlippedData5(t *testing.T) {
 	testGolayErrorCorrection(t, 12, 23, 5, 5.0, false, "FlippedData5")

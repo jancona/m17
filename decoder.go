@@ -155,7 +155,7 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 
 	case typ == StreamSync:
 		var f streamFrame
-		f.data, f.lich, f.fn, f.lichCnt, f.e = d.decodeStreamFrame(softBits)
+		f.data, f.lich, f.lichOK, f.fn, f.lichCnt, f.e = d.decodeStreamFrame(softBits)
 		// Frame numbers count up by one per frame, modulo 0x8000. Only a
 		// repeat of the last frame is dropped: the same frame detected twice.
 		// Anything else is passed on, in sequence or not (but see below for
@@ -186,8 +186,7 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 		}
 		if p := d.pending; p != nil && fn7 == (p.fn+1)&0x7fff {
 			d.pending = nil
-			d.streamFrame(*p)
-			if d.syncedType == StreamSync { // p could have ended the stream
+			if !d.streamFrame(*p) { // p could have ended the stream
 				d.streamFrame(f)
 			}
 			break
@@ -228,6 +227,7 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 type streamFrame struct {
 	data    []byte
 	lich    []byte
+	lichOK  bool // every Golay block of the LICH decoded
 	fn      uint16
 	lichCnt byte
 	e       int
@@ -241,14 +241,18 @@ func (d *Decoder) inSequence(fn7 uint16) bool {
 	return (fn7-next)&0x7fff < 25
 }
 
-// streamFrame takes in a stream frame accepted as part of the stream.
-func (d *Decoder) streamFrame(f streamFrame) {
+// streamFrame takes in a stream frame accepted as part of the stream. It
+// reports whether the frame ended the stream.
+func (d *Decoder) streamFrame(f streamFrame) (ended bool) {
 	d.frameData = f.data
 	lich, fn, lichCnt, e := f.lich, f.fn, f.lichCnt, f.e
 	fn7 := fn & 0x7fff
 	d.errors += e
 	d.bits += 272
-	if d.lichParts != 0x3F && lichCnt < 6 { //6 chunks = 0b111111
+	// A LICH with an uncorrectable Golay block holds raw bits: storing it
+	// would spoil the LSF being rebuilt, which then fails its CRC and starts
+	// over. Skip it and wait for the chunk to come round again.
+	if f.lichOK && d.lichParts != 0x3F && lichCnt < 6 { //6 chunks = 0b111111
 		//reconstruct LSF chunk by chunk
 		copy(d.lsfBytes[lichCnt*5:lichCnt*5+5], lich)
 		d.lichParts |= (1 << lichCnt)
@@ -296,6 +300,7 @@ func (d *Decoder) streamFrame(f streamFrame) {
 	} else {
 		d.lastStreamFN = fn
 	}
+	return lastFrame
 }
 
 func decodeLSF(softBit []SoftBit) (*LSF, int) {
@@ -332,7 +337,7 @@ func decodeLSF(softBit []SoftBit) (*LSF, int) {
 	return l, e
 }
 
-func (d *Decoder) decodeStreamFrame(softBit []SoftBit) (frameData []byte, lich []byte, fn uint16, lichCnt byte, e int) {
+func (d *Decoder) decodeStreamFrame(softBit []SoftBit) (frameData []byte, lich []byte, lichOK bool, fn uint16, lichCnt byte, e int) {
 	// log.Printf("[DEBUG] decodeStreamFrame: len(pld): %d", len(pld))
 	// log.Printf("[DEBUG] pld: [% 1.1f]", pld)
 
@@ -340,7 +345,7 @@ func (d *Decoder) decodeStreamFrame(softBit []SoftBit) (frameData []byte, lich [
 
 	dSoftBit := DeinterleaveSoftBits(softBit)
 
-	lich = DecodeLICH(dSoftBit[:96])
+	lich, lichOK = DecodeLICHChecked(dSoftBit[:96])
 	lichCnt = lich[5] >> 5
 
 	//decode
@@ -354,7 +359,7 @@ func (d *Decoder) decodeStreamFrame(softBit []SoftBit) (frameData []byte, lich [
 	//shift 1+2 positions left - get rid of the encoded flushing bits and FN
 	frameData = frameData[1+2:]
 
-	return frameData, lich, fn, lichCnt, e
+	return frameData, lich, lichOK, fn, lichCnt, e
 }
 
 func (d *Decoder) decodePacketFrame(softBit []SoftBit) ([]byte, int) {
