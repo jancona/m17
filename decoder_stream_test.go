@@ -263,3 +263,59 @@ func TestDecoderDropsStrayFrames(t *testing.T) {
 		t.Errorf("frames %04x, want %04x", got, want)
 	}
 }
+
+// lichAcquiredAt feeds frames to a decoder that saw no LSF and returns how
+// many it took to rebuild the LSF from the LICH (0 if it never did).
+func lichAcquiredAt(frames [][]SoftBit) int {
+	var ev []streamEvent
+	d := recordingDecoder(&ev)
+	for i, f := range frames {
+		d.DecodeFrame(StreamSync, f)
+		for _, e := range ev {
+			if e.kind == "lich" {
+				return i + 1
+			}
+		}
+	}
+	return 0
+}
+
+// TestDecoderLateEntry: a receiver that joins a stream partway through, with
+// a frame number far from 0, rebuilds the LSF from the first six frames' LICH
+// chunks. The first frame is out of sequence and held until the second
+// follows on from it; the second used to be dropped then, because no LSF
+// meant the decoder was not yet synced, and its chunk had to wait another
+// six frames.
+func TestDecoderLateEntry(t *testing.T) {
+	a := streamLSF(t, "W2JJT")
+	var frames [][]SoftBit
+	for fn := uint16(0x1234); fn < 0x1234+12; fn++ {
+		frames = append(frames, encodeStreamFrame(t, a, fn))
+	}
+	if n := lichAcquiredAt(frames); n != 6 {
+		t.Errorf("LSF rebuilt after %d frames, want 6", n)
+	}
+}
+
+// TestDecoderSkipsUncorrectableLICH: a frame whose LICH has an uncorrectable
+// Golay block (4 bit errors) contributes no chunk. Storing its raw bits
+// would spoil the rebuilt LSF, which would fail its CRC and start over.
+func TestDecoderSkipsUncorrectableLICH(t *testing.T) {
+	a := streamLSF(t, "W2JJT")
+	var frames [][]SoftBit
+	for fn := uint16(0x1234); fn < 0x1234+18; fn++ {
+		frames = append(frames, encodeStreamFrame(t, a, fn))
+	}
+	// Flip 4 bits of the first Golay block of frame 2's LICH. Bit i after
+	// deinterleaving is bit interleaveSequence[i] on air, and flipping a
+	// soft bit commutes with derandomizing.
+	for i := range 4 {
+		b := &frames[1][interleaveSequence[i]]
+		*b = SoftTrue - *b
+	}
+	// Frames 1 and 3-6 give five chunks; frame 7 repeats frame 1's, and
+	// frame 8 brings frame 2's.
+	if n := lichAcquiredAt(frames); n != 8 {
+		t.Errorf("LSF rebuilt after %d frames, want 8", n)
+	}
+}

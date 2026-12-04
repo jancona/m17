@@ -13,6 +13,7 @@ package m17
 
 import (
 	"fmt"
+	"math/bits"
 )
 
 // Constants for soft-decision logic
@@ -36,11 +37,13 @@ var encodeMatrix = [12]uint16{
 	0xd99, 0x3da, 0x7b4, 0xf68, 0x63b, 0xc75,
 }
 
-// Precomputed decoding matrix for Golay(24, 12)
-// var decodeMatrix = [12]uint16{
-// 	0xc75, 0x49f, 0x93e, 0x6e3, 0xdc6, 0xf13,
-// 	0xab9, 0x1ed, 0x3da, 0x7b4, 0xf68, 0xa4f,
-// }
+// decodeMatrix is the transpose of encodeMatrix. With B = encodeMatrix,
+// B·Bᵀ = I, so a syndrome s = e_d·B + e_p maps to s·Bᵀ = e_d + e_p·Bᵀ: the
+// second step of the standard extended-Golay syndrome decoder.
+var decodeMatrix = [12]uint16{
+	0xc75, 0x49f, 0x93e, 0x6e3, 0xdc6, 0xf13,
+	0xab9, 0x1ed, 0x3da, 0x7b4, 0xf68, 0xa4f,
+}
 
 // Encode24 encodes a 12-bit value with Golay(24, 12)
 // data: 12-bit input value (right justified)
@@ -160,151 +163,156 @@ func SoftCalcChecksum(out, value []SoftBit) {
 	copy(out, checksum)
 }
 
-// SoftDetectErrors detects errors in a soft-valued Golay(24, 12) codeword
+// golayErrorPattern decodes a hard 24-bit word (bit 0 = LSB, data in bits
+// 23..12) by syndrome decoding. It returns the error pattern of weight <= 3
+// that turns received into a codeword, or false if there is none (the word
+// is at distance 4 or more from every codeword).
+func golayErrorPattern(received uint32) (uint32, bool) {
+	s := CalculateSyndrome(received) // e_d·B + e_p
+	// No data-bit errors.
+	if bits.OnesCount16(s) <= 3 {
+		return uint32(s), true
+	}
+	// One data-bit error, up to two check-bit errors.
+	for i := range 12 {
+		if t := s ^ encodeMatrix[i]; bits.OnesCount16(t) <= 2 {
+			return 1<<(12+i) | uint32(t), true
+		}
+	}
+	s2 := uint16(0) // s·Bᵀ = e_d + e_p·Bᵀ
+	for j := range 12 {
+		if s&(1<<j) != 0 {
+			s2 ^= decodeMatrix[j]
+		}
+	}
+	// No check-bit errors.
+	if bits.OnesCount16(s2) <= 3 {
+		return uint32(s2) << 12, true
+	}
+	// One check-bit error, up to two data-bit errors.
+	for i := range 12 {
+		if t := s2 ^ decodeMatrix[i]; bits.OnesCount16(t) <= 2 {
+			return uint32(t)<<12 | 1<<i, true
+		}
+	}
+	return 0, false
+}
+
+// SoftDetectErrors makes hard decisions on a Golay(24, 12) codeword given as
+// soft bits in LSB-first order (codeword[i] is bit i) and returns the error
+// pattern of weight <= 3 that corrects them, or 0xFFFFFFFF if there is none.
 func SoftDetectErrors(codeword []SoftBit) uint32 {
-	// Convert to hard decisions first
-	hardCodeword := uint32(0)
-	for i := 0; i < 24; i++ {
-		if codeword[i] > 0x7FFF {
-			hardCodeword |= (1 << i)
+	var hard uint32
+	for i := range 24 {
+		if codeword[i] > SoftThreshold {
+			hard |= 1 << i
 		}
 	}
-
-	// Extract data and parity
-	data := uint16((hardCodeword >> 12) & 0xFFF)
-	parity := uint16(hardCodeword & 0xFFF)
-
-	// Calculate expected parity
-	expectedParity := uint16(Encode24(data) & 0xFFF)
-
-	// Calculate syndrome
-	syndrome := parity ^ expectedParity
-
-	if syndrome == 0 {
-		return 0 // No errors
+	e, ok := golayErrorPattern(hard)
+	if !ok {
+		return ErrorDetectionFailed
 	}
-
-	// Golay(24,12) can correct up to 3 errors
-	// Try to find the error pattern
-
-	// First, try direct syndrome lookup (errors only in parity)
-	if hammingWeight(syndrome) <= 3 {
-		return uint32(syndrome)
-	}
-
-	// Try single data bit errors
-	for i := 0; i < 12; i++ {
-		testData := data ^ (1 << i)
-		testParity := uint16(Encode24(testData) & 0xFFF)
-		testSyndrome := parity ^ testParity
-
-		if hammingWeight(testSyndrome) <= 2 {
-			return (uint32(1) << (12 + i)) | uint32(testSyndrome)
-		}
-	}
-
-	// Try double data bit errors
-	for i := 0; i < 12; i++ {
-		for j := i + 1; j < 12; j++ {
-			testData := data ^ (1 << i) ^ (1 << j)
-			testParity := uint16(Encode24(testData) & 0xFFF)
-			testSyndrome := parity ^ testParity
-
-			if hammingWeight(testSyndrome) <= 1 {
-				return (uint32(1) << (12 + i)) | (uint32(1) << (12 + j)) | uint32(testSyndrome)
-			}
-		}
-	}
-
-	// Try triple data bit errors
-	for i := 0; i < 12; i++ {
-		for j := i + 1; j < 12; j++ {
-			for k := j + 1; k < 12; k++ {
-				testData := data ^ (1 << i) ^ (1 << j) ^ (1 << k)
-				testParity := uint16(Encode24(testData) & 0xFFF)
-				testSyndrome := parity ^ testParity
-
-				if testSyndrome == 0 {
-					return (uint32(1) << (12 + i)) | (uint32(1) << (12 + j)) | (uint32(1) << (12 + k))
-				}
-			}
-		}
-	}
-
-	// Try mixed errors (some in data, some in parity)
-	// This is more complex and might need the full algebraic approach
-	// For now, let's try a few more patterns
-
-	// Try 1 data + 1 parity error
-	for i := 0; i < 12; i++ {
-		testData := data ^ (1 << i)
-		testParity := uint16(Encode24(testData) & 0xFFF)
-		testSyndrome := parity ^ testParity
-
-		if hammingWeight(testSyndrome) == 1 {
-			return (uint32(1) << (12 + i)) | uint32(testSyndrome)
-		}
-	}
-
-	// Try 2 data + 1 parity error
-	for i := 0; i < 12; i++ {
-		for j := i + 1; j < 12; j++ {
-			testData := data ^ (1 << i) ^ (1 << j)
-			testParity := uint16(Encode24(testData) & 0xFFF)
-			testSyndrome := parity ^ testParity
-
-			if hammingWeight(testSyndrome) == 1 {
-				return (uint32(1) << (12 + i)) | (uint32(1) << (12 + j)) | uint32(testSyndrome)
-			}
-		}
-	}
-
-	return 0xFFFFFFFF // Uncorrectable
+	return e
 }
 
-// hammingWeight calculates the Hamming weight (number of 1 bits) of a 16-bit value
-func hammingWeight(value uint16) int {
-	weight := 0
-	for i := 0; i < 16; i++ {
-		if (value>>i)&1 != 0 {
-			weight++
-		}
-	}
-	return weight
-}
+// golayChaseBits is how many of the least reliable bits Chase decoding tries
+// flipping (at most 2^4 = 16 trial decodes).
+const golayChaseBits = 4
 
-// SoftDecode24 performs soft decode of Golay(24, 12) codeword
+// golayUncertain is the reliability (distance from SoftThreshold) below which
+// a bit may be flipped in a Chase trial: within a quarter of full scale of
+// the threshold. Confident bits are never flipped, so hard inputs decode
+// exactly as by hard decision, and a word with 4 hard errors is reported
+// rather than miscorrected. In simulation (AWGN on the 4FSK symbols, soft
+// bits from CalcSoftbits) wider windows gained nothing.
+const golayUncertain = 0x4000
+
+// SoftDecode24 performs soft-decision decoding of a Golay(24, 12) codeword.
+// codeword[0] is bit 23, the first on air. It returns the 12 data bits, or
+// 0xFFFF if no codeword was found.
+//
+// It uses Chase-II decoding: the hard decision, and each variant of it with
+// some of the (up to 4) least reliable uncertain bits flipped, are
+// hard-decoded (up to 3 errors each), and of the codewords found the one
+// nearest the soft input is kept. Besides any 3 bit errors, this corrects
+// every pattern of f errors and e erasures with 2f+e < 8 (7 erasures, say),
+// which hard decoding cannot: the transmitted codeword is then within 3.5
+// bits of the input and is found, and any other codeword is more than 4.5
+// bits away.
 func SoftDecode24(codeword [24]SoftBit) uint16 {
-	// Match the bit order in M17 - create local copy with reversed bit order
-	cw := [24]SoftBit{}
-	for i := uint8(0); i < 24; i++ {
-		cw[i] = codeword[23-i]
+	var hard uint32
+	// The least reliable uncertain bits, as bit numbers, most uncertain first.
+	var lrb [golayChaseBits]int
+	var lrbRel [golayChaseBits]int
+	n := 0
+	for i, b := range codeword {
+		if b > SoftThreshold {
+			hard |= 1 << (23 - i)
+		}
+		rel := int(b) - SoftThreshold
+		if rel < 0 {
+			rel = -rel - 1
+		}
+		if rel >= golayUncertain {
+			continue
+		}
+		k := n
+		for k > 0 && rel < lrbRel[k-1] {
+			k--
+		}
+		if k == golayChaseBits {
+			continue
+		}
+		if n < golayChaseBits {
+			n++
+		}
+		copy(lrbRel[k+1:n], lrbRel[k:n-1])
+		copy(lrb[k+1:n], lrb[k:n-1])
+		lrbRel[k], lrb[k] = rel, 23-i
 	}
 
-	// Call the error detection function
-	errors := SoftDetectErrors(cw[:])
-
-	if errors == 0xFFFFFFFF {
-		return 0xFFFF
+	best, bestDist := uint16(0xFFFF), uint32(1<<32-1)
+	for m := range 1 << n {
+		trial := hard
+		for k := range n {
+			if m&(1<<k) != 0 {
+				trial ^= 1 << lrb[k]
+			}
+		}
+		e, ok := golayErrorPattern(trial)
+		if !ok {
+			continue
+		}
+		cw := trial ^ e
+		var dist uint32
+		for i, b := range codeword {
+			if (cw>>(23-i))&1 != 0 {
+				dist += SoftOne - uint32(b)
+			} else {
+				dist += uint32(b)
+			}
+		}
+		if dist < bestDist {
+			best, bestDist = uint16(cw>>12), dist
+		}
 	}
-
-	// Reconstruct the received word exactly as in C code
-	low16 := SoftToInt(cw[0:16], 16)
-	high8 := SoftToInt(cw[16:24], 8)
-	receivedWord := uint32(low16) | (uint32(high8) << 16)
-
-	// Apply error correction
-	correctedWord := receivedWord ^ errors
-
-	// Extract the data bits
-	result := uint16((correctedWord >> 12) & 0x0FFF)
-
-	return result
+	return best
 }
 
 // DecodeLICH decodes LICH into a 6-byte array
 // inp: pointer to an array of 96 soft bits
+// A block that cannot be decoded contributes its uncorrected data bits; use
+// DecodeLICHChecked to find out whether that happened.
 func DecodeLICH(inp []SoftBit) []byte {
+	l, _ := DecodeLICHChecked(inp)
+	return l
+}
+
+// DecodeLICHChecked is DecodeLICH, also reporting whether all four Golay
+// blocks decoded. If ok is false, the LICH holds uncorrected bits and should
+// not be trusted.
+func DecodeLICHChecked(inp []SoftBit) (lich []byte, ok bool) {
+	ok = true
 	outp := make([]byte, 6)
 	if len(inp) < 96 {
 		panic("input buffer too small for LICH decoding")
@@ -321,14 +329,15 @@ func DecodeLICH(inp []SoftBit) []byte {
 		tmp := SoftDecode24(blockData)
 
 		if tmp == 0xFFFF {
+			ok = false
 			// If decoding fails, try to extract what we can from hard decisions
-			hardBits := uint16(0)
+			hardBits := uint32(0)
 			for i := 0; i < 24; i++ {
 				if blockData[23-i] > 0x7FFF {
 					hardBits |= (1 << i)
 				}
 			}
-			tmp = (hardBits >> 12) & 0x0FFF
+			tmp = uint16(hardBits>>12) & 0x0FFF
 		}
 
 		switch block {
@@ -346,7 +355,7 @@ func DecodeLICH(inp []SoftBit) []byte {
 			outp[5] = uint8(tmp & 0xFF)
 		}
 	}
-	return outp
+	return outp, ok
 }
 
 // EncodeLICH encodes 6 bytes into 12 bytes using Golay encoding
@@ -378,36 +387,15 @@ func EncodeLICH(inp []uint8) []byte {
 	return outp
 }
 
-// HardDecode24 performs hard-decision decoding of a Golay(24,12) codeword
-// This is a simpler version that works with hard bits (0 or 1)
+// HardDecode24 performs hard-decision decoding of a Golay(24,12) codeword.
+// It corrects any pattern of up to 3 bit errors and returns an error when the
+// received word is not within distance 3 of any codeword (e.g. 4 errors).
 func HardDecode24(codeword uint32) (uint16, error) {
-	// First check if it's a valid codeword
-	data := uint16((codeword >> 12) & 0xFFF)
-	expectedCodeword := Encode24(data)
-
-	// Calculate Hamming distance
-	hammingDistance := CalculateHammingDistance(codeword, expectedCodeword)
-
-	// If the distance is too large, don't even try soft decoding
-	if hammingDistance > 6 { // More than 6 errors is definitely uncorrectable
+	e, ok := golayErrorPattern(codeword & 0xFFFFFF)
+	if !ok {
 		return 0, fmt.Errorf("uncorrectable errors detected")
 	}
-
-	// Convert to soft bits
-	var softBits [24]SoftBit
-	for i := uint8(0); i < 24; i++ {
-		if (codeword>>(23-i))&1 != 0 {
-			softBits[i] = SoftOne
-		} else {
-			softBits[i] = SoftZero
-		}
-	}
-
-	result := SoftDecode24(softBits)
-	if result == 0xFFFF {
-		return 0, fmt.Errorf("uncorrectable errors detected")
-	}
-	return result, nil
+	return uint16((codeword^e)>>12) & 0xFFF, nil
 }
 
 // CalculateHammingDistance calculates the Hamming distance between two codewords
