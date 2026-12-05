@@ -177,7 +177,7 @@ type gpioLine interface {
 type CC1200 struct {
 	modem     io.ReadWriteCloser
 	rxSymbols chan float32
-	s2s       SymbolToSample
+	txMod     *BasebandModulator
 	frameSink func(typ uint16, softBits []m17.SoftBit)
 
 	mutex      sync.Mutex
@@ -235,7 +235,7 @@ func NewCC1200(
 
 	ret := &CC1200{
 		rxSymbols:  make(chan float32, 1),
-		s2s:        NewSymbolToSample(rrcTaps5, TXSymbolScalingCoeff*transmitGain, false, 5),
+		txMod:      NewBasebandModulator(),
 		cmdSource:  make(chan commandV2, 1),
 		lastTXData: time.Now(),
 	}
@@ -415,11 +415,23 @@ func (m *CC1200) processReceivedData(rxSource chan int8, zmqSource chan byte) {
 }
 
 func (m *CC1200) processSymbols() {
-	processSymbolStream(m.rxSymbols, m.frameSink, 5)
+	processSymbolStream(m.rxSymbols, m.frameSink, basebandSPS)
 }
 
+// cc1200RXHzPerUnit converts the CC1200's IIR-filtered discriminator output
+// to the Hz of deviation the shared baseband receiver takes. It is the ratio
+// of the two receivers' matched-filter scalings, so the CC1200 decodes
+// exactly as it did when it scaled by RXSymbolScalingCoeff itself; it is not
+// an independent calibration of the chip.
+const cc1200RXHzPerUnit = RXSymbolScalingCoeff / rxScalingCoeffHz
+
+// cc1200TXUnitsPerHz converts baseband in Hz to the CC1200's CFM_TX_DATA_IN
+// units: TXSymbolScalingCoeff × sqrt(5) per symbol unit, as before.
+const cc1200TXUnitsPerHz = TXSymbolScalingCoeff / SymbolDeviationHz
+
 func (m *CC1200) rxPipeline(sampleSource chan int8) (chan float32, error) {
-	// modem samples --> to float64 --> IIR filter --> RRC filter & scale
+	// modem samples --> to float64 --> IIR filter --> Hz --> shared baseband
+	// receiver (RRC filter & scale)
 	var err error
 
 	conv := NewConverter[int8, float64](sampleSource)
@@ -433,13 +445,9 @@ func (m *CC1200) rxPipeline(sampleSource chan int8) (chan float32, error) {
 	if err != nil {
 		return nil, fmt.Errorf("iir filter: %w", err)
 	}
+	hz := NewScaler(iir.Source(), cc1200RXHzPerUnit)
 
-	s2s := NewSampleToSymbol(iir.Source(), rrcTaps5, RXSymbolScalingCoeff)
-	// ds, err := NewDownsampler(s2s.Source(), 5, 0)
-	// if err != nil {
-	// 	return nil, fmt.Errorf("downsampler: %w", err)
-	// }
-	return s2s.Source(), nil
+	return basebandRXSymbols(hz.Source(), BasebandSampleRate)
 }
 
 func (m *CC1200) setNRSTGPIO(set bool) error {
@@ -513,66 +521,16 @@ func (m *CC1200) TransmitPacket(p m17.Packet) error {
 		return err
 	}
 
-	var syms []m17.Symbol
-	//fill preamble
-	syms = m17.AppendPreamble(nil, m17.LSFPreamble)
-	err := write(syms)
+	// Preamble, LSF, packet frames, EOT
+	bursts, err := packetBursts(p)
 	if err != nil {
-		return fmt.Errorf("failed to send preamble: %w", err)
+		return err
 	}
-	// log.Printf("[DEBUG] TransmitPacket: sent preamble")
-	syms, err = generateLSFSymbols(p.LSF)
-	if err != nil {
-		return fmt.Errorf("failed to generate LSF symbols: %w", err)
-	}
-	err = write(syms)
-	if err != nil {
-		return fmt.Errorf("failed to send LSF: %w", err)
-	}
-	// log.Printf("[DEBUG] TransmitPacket: sent LSF")
-
-	chunkCnt := 0
-	packetData := p.PayloadBytes()
-	for bytesLeft := len(packetData); bytesLeft > 0; bytesLeft -= 25 {
-		// log.Printf("[DEBUG] TransmitPacket: packetData: [% x], bytesLeft: %d", packetData, bytesLeft)
-		syms = m17.AppendSyncwordSymbols(nil, m17.PacketSync)
-		chunk := make([]byte, 25+1) // 25 bytes from the packet plus 6 bits of metadata
-		if bytesLeft > 25 {
-			// not the last chunk
-			copy(chunk, packetData[chunkCnt*25:chunkCnt*25+25])
-			chunk[25] = byte(chunkCnt << 2)
-		} else {
-			// last chunk
-			copy(chunk, packetData[chunkCnt*25:chunkCnt*25+bytesLeft])
-			//EOT bit set to 1, set counter to the amount of bytes in this (the last) chunk
-			if bytesLeft%25 == 0 {
-				chunk[25] = (1 << 7) | ((25) << 2)
-			} else {
-				chunk[25] = uint8((1 << 7) | ((bytesLeft % 25) << 2))
-			}
-		}
-		//encode the packet chunk
-		// log.Printf("[DEBUG] TransmitPacket:  chunk: [% x]", chunk)
-		b, err := m17.ConvolutionalEncode(chunk, m17.PacketPuncturePattern, m17.PacketModeFinalBit)
-		if err != nil {
-			return fmt.Errorf("unable to encode packet: %w", err)
-		}
-		encodedBits := m17.NewPayloadBits(b)
-		rfBits := m17.InterleaveBits(encodedBits)
-		rfBits = m17.RandomizeBits(rfBits)
-		// Append chunk to the output
-		syms = m17.AppendBits(syms, rfBits)
+	for _, syms := range bursts {
 		err = write(syms)
 		if err != nil {
-			return fmt.Errorf("failed to send: %w", err)
+			return fmt.Errorf("failed to send packet: %w", err)
 		}
-		// log.Printf("[DEBUG] TransmitPacket: sent payload, bytesLeft: %d", bytesLeft)
-		chunkCnt++
-	}
-	syms = m17.AppendEOT(nil)
-	err = write(syms)
-	if err != nil {
-		return fmt.Errorf("failed to send EOT: %w", err)
 	}
 	log.Printf("[DEBUG] Finished TransmitPacket")
 	onAir := started.Add(time.Duration(sent) * m17.FrameTime / m17.SymbolsPerFrame)
@@ -586,8 +544,6 @@ func (m *CC1200) TransmitPacket(p m17.Packet) error {
 }
 
 func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
-	var syms []m17.Symbol
-	var err error
 	// log.Printf("[DEBUG] TransmitVoiceStream id: %04x, fn: %04x, last: %v", sd.StreamID, sd.FrameNumber, sd.LastFrame)
 	m.mutex.Lock()
 	firstFrame := m.txState != txActiveCC1200
@@ -600,52 +556,31 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	m.txStreamID = sd.StreamID
 	if handover {
 		log.Printf("[DEBUG] Stream %04x takes over, sending EOT", sd.StreamID)
-		err = m.writeSymbols(m17.AppendEOT(nil))
-		if err != nil {
-			return fmt.Errorf("failed to send EOT: %w", err)
-		}
 	}
 	if firstFrame || handover {
 		log.Printf("[DEBUG] Sending LSF for stream %x, lsf: %v", sd.StreamID, sd.LSF)
-		if firstFrame {
-			m.stopRX()
-			time.Sleep(2 * time.Millisecond)
-			m.startTX()
-			time.Sleep(10 * time.Millisecond)
-		}
-
-		//fill preamble
-		syms = m17.AppendPreamble(nil, m17.LSFPreamble)
-		err := m.writeSymbols(syms)
-		if err != nil {
-			return fmt.Errorf("failed to send preamble: %w", err)
-		}
-		syms, err = generateLSFSymbols(sd.LSF)
-		if err != nil {
-			return fmt.Errorf("failed to generate LSF symbols: %w", err)
-		}
-		err = m.writeSymbols(syms)
-		if err != nil {
-			return fmt.Errorf("failed to send LSF: %w", err)
-		}
-	}
-	// log.Printf("[DEBUG] Sending frame of stream %x, fn %d", sd.StreamID, sd.FrameNumber)
-	syms, err = generateStreamSymbols(sd)
-	if err != nil {
-		return fmt.Errorf("failed to generate LSF symbols: %w", err)
-	}
-	err = m.writeSymbols(syms)
-	if err != nil {
-		return fmt.Errorf("failed to send stream frame: %w", err)
 	}
 	if sd.LastFrame {
-		// send EOT
 		log.Printf("[DEBUG] Sending EOT for stream %04x, fn %04x", sd.StreamID, sd.FrameNumber)
-		syms = m17.AppendEOT(nil)
+	}
+	// [EOT,] [preamble, LSF,] stream frame[, EOT]
+	bursts, err := streamFrameBursts(sd, firstFrame, handover)
+	if err != nil {
+		return err
+	}
+	if firstFrame {
+		m.stopRX()
+		time.Sleep(2 * time.Millisecond)
+		m.startTX()
+		time.Sleep(10 * time.Millisecond)
+	}
+	for _, syms := range bursts {
 		err = m.writeSymbols(syms)
 		if err != nil {
-			return fmt.Errorf("failed to send EOT: %w", err)
+			return fmt.Errorf("failed to send stream: %w", err)
 		}
+	}
+	if sd.LastFrame {
 		log.Printf("[DEBUG] Finished TransmitVoiceStream")
 		time.Sleep(endTXWait)
 		log.Printf("[DEBUG] Finished TransmitVoiceStream wait")
@@ -811,7 +746,11 @@ func (m *CC1200) setFreqCorrection(corr int16) error {
 	return nil
 }
 func (m *CC1200) writeSymbols(symbols []m17.Symbol) error {
-	buf := m.s2s.Transform(symbols)
+	baseband := m.txMod.Modulate(symbols)
+	buf := make([]byte, len(baseband))
+	for i, hz := range baseband {
+		buf[i] = byte(int8(hz * cc1200TXUnitsPerHz))
+	}
 	if m.debugLog != nil {
 		_, err := m.debugLog.Write(buf)
 		if err != nil {
