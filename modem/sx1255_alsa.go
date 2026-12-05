@@ -54,6 +54,10 @@ const (
 	// commercial radio, measured through the same receiver.
 	rxScalingCoeffSX1255 = 2.48
 
+	// sx1255DemodRate is the rate the SX1255 receiver demodulates FM at,
+	// after decimating 125 kSa/s by 5.
+	sx1255DemodRate = sampleRateSX1255 / 5
+
 	// basebandDCAvgCntSX1255 is the averaging window of the software AFC, in
 	// samples at the post-decimation rate (25 kSa/s). 4000 samples = 160 ms,
 	// about four M17 frames. See sx1255RXPipelineTuned for why this exists.
@@ -410,29 +414,21 @@ func (m *SX1255) openALSAPlayback() error {
 // sx1255WriteSymbols converts M17 symbols to IQ samples via the TX DSP
 // pipeline and writes them to the ALSA playback device.
 //
-// Pipeline: symbols → RRC pulse shaping → resample 24k→125k → FM mod → IQ → ALSA
+// Pipeline: symbols → BasebandModulator (RRC pulse shaping, Hz) → resample 24k→125k → FM mod → IQ → ALSA
 //
 // The DSP state (pulse shaper, resampler, FM modulator) persists on the modem
 // struct so that consecutive calls produce a continuous waveform.
 func (m *SX1255) sx1255WriteSymbols(symbols []m17.Symbol) error {
-	// 1. RRC pulse shaping: symbols → baseband at 24 kSa/s (5 sps)
-	baseband24k := m.txRRC.Process(symbols)
-
-	// Apply sqrt(sps) gain to match M17 TX deviation.
-	// The rrcTaps5 filter has sqrt(5) gain baked into the taps, but pulse
-	// shaping via zero-stuffing + convolution divides it out. We need to
-	// restore it so symbol ±3 produces ±2400 Hz deviation.
-	for i := range baseband24k {
-		baseband24k[i] *= math.Sqrt(5)
-	}
+	// 1. RRC pulse shaping: symbols → baseband in Hz at 24 kSa/s (5 sps).
+	// Symbol ±3 produces ±2400 Hz deviation.
+	baseband24k := m.txMod.Modulate(symbols)
 
 	// 2. Rational resample: 24 kSa/s → 125 kSa/s (ratio 125/24)
 	baseband125k := m.txResampler.Process(baseband24k)
 
-	// 3. FM modulate: baseband → complex IQ at 125 kSa/s
-	// deviationHz=800: symbol +1 → +800 Hz, symbol +3 → +2400 Hz
-	const deviationHz = 800.0
-	iq := m.txFMMod.Modulate(baseband125k, deviationHz)
+	// 3. FM modulate: baseband → complex IQ at 125 kSa/s. The baseband is
+	// already in Hz, so one unit is one Hz of deviation.
+	iq := m.txFMMod.Modulate(baseband125k, 1.0)
 
 	// 4. Pack complex IQ → stereo S32_LE bytes and write to ALSA
 	if err := m.sx1255WriteIQ(iq); err != nil {
@@ -500,9 +496,10 @@ func (m *SX1255) sx1255WriteIQ(iq []complex128) error {
 //	125 kSa/s complex IQ
 //	→ DC removal
 //	→ Polyphase decimating FIR (125k → 25k, channel filter)
-//	→ FM demodulator (complex IQ → real instantaneous frequency)
-//	→ Rational resampler (25k → 24k, ratio 24/25)
-//	→ RRC matched filter (5 sps at 24 kSa/s → symbols)
+//	→ FM demodulator with AFC (complex IQ → real instantaneous frequency)
+//	→ scale radians per sample to Hz
+//	→ Rational resampler (25k → 24k, ratio 24/25)  } the shared baseband
+//	→ RRC matched filter (5 sps at 24 kSa/s → symbols) } receiver, basebandRXSymbols
 //
 // It takes the IQ source as a channel rather than an ALSA device so the chain
 // can also be driven from a recorded capture — see sx1255_capture_test.go.
@@ -551,14 +548,20 @@ func sx1255RXPipelineTuned(iqSamples chan complex128, basebandDCAvgCnt int, scal
 	// 1 ms and 100 ms at 25 kSa/s. A count below 2 turns the AFC off.
 	demodulated := NewFMDemodAFC(decimator.Source(), basebandDCAvgCnt, 25, 2500).Source()
 
-	// Rational resampler: 25 kSa/s → 24 kSa/s (ratio 24/25)
-	resampler := NewRationalResampler(demodulated, 24, 25)
+	// Radians per sample → Hz of deviation, the unit of the shared baseband
+	// receiver.
+	hz := NewScaler(demodulated, sx1255DemodRate/(2*math.Pi))
 
 	// No IIR pre-emphasis filter — that's CC1200-specific. The FM demodulator
 	// output doesn't need the same compensation as the CC1200's baseband.
 
-	// RRC matched filter → symbols
-	s2s := NewSampleToSymbol(resampler.Source(), rrcTaps5, scalingCoeff)
-
-	return s2s.Source()
+	// Shared baseband receiver: rational resampler 25 kSa/s → 24 kSa/s (ratio
+	// 24/25), then RRC matched filter → symbols. scalingCoeff is per radian
+	// per sample at sx1255DemodRate, so restate it per Hz.
+	symbols, err := basebandRXSymbolsScaled(hz.Source(), sx1255DemodRate, scalingCoeff*2*math.Pi/sx1255DemodRate)
+	if err != nil {
+		// sx1255DemodRate is a supported rate.
+		panic(err)
+	}
+	return symbols
 }

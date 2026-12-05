@@ -124,7 +124,7 @@ type SX1255 struct {
 	rxMutedUntil atomic.Int64
 
 	// TX DSP state — persists across writeSymbols calls within a transmission
-	txRRC       *TXPulseShaper
+	txMod       *BasebandModulator
 	txResampler *BatchResampler
 	txFMMod     *BatchFMModulator
 
@@ -252,7 +252,7 @@ func NewSX1255(
 	}
 
 	// Initialize TX DSP pipeline state
-	m.txRRC = NewTXPulseShaper(rrcTaps5, 5)
+	m.txMod = NewBasebandModulator()
 	m.txResampler = NewBatchResampler(125, 24) // 24 kSa/s → 125 kSa/s
 	m.txFMMod = NewBatchFMModulator(float64(sampleRateSX1255))
 
@@ -336,7 +336,7 @@ func (m *SX1255) sx1255WaitPLLLock(tx bool, timeout time.Duration) bool {
 // StartDecoding registers the frame sink callback and starts the symbol processing goroutine.
 func (m *SX1255) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 	m.frameSink = sink
-	go processSymbolStream(m.rxSymbols, m.frameSink, 5)
+	go processSymbolStream(m.rxSymbols, m.frameSink, basebandSPS)
 }
 
 // Start enables the RX path.
@@ -432,7 +432,7 @@ func (m *SX1255) startTX(txState int) (bool, error) {
 	}
 
 	// Reset TX DSP state for clean waveform start
-	m.txRRC.Reset()
+	m.txMod.Reset()
 	m.txResampler.Reset()
 	m.txFMMod.Reset()
 
@@ -499,60 +499,16 @@ func (m *SX1255) TransmitPacket(p m17.Packet) error {
 	}
 	time.Sleep(10 * time.Millisecond) // TX PA settle time
 
-	// Preamble
-	syms := m17.AppendPreamble(nil, m17.LSFPreamble)
-	err = m.sx1255WriteSymbols(syms)
+	// Preamble, LSF, packet frames, EOT
+	bursts, err := packetBursts(p)
 	if err != nil {
-		return fmt.Errorf("failed to send preamble: %w", err)
+		return err
 	}
-
-	// m17.LSF
-	syms, err = generateLSFSymbols(p.LSF)
-	if err != nil {
-		return fmt.Errorf("failed to generate LSF symbols: %w", err)
-	}
-	err = m.sx1255WriteSymbols(syms)
-	if err != nil {
-		return fmt.Errorf("failed to send LSF: %w", err)
-	}
-
-	// m17.Packet chunks
-	chunkCnt := 0
-	packetData := p.PayloadBytes()
-	for bytesLeft := len(packetData); bytesLeft > 0; bytesLeft -= 25 {
-		syms = m17.AppendSyncwordSymbols(nil, m17.PacketSync)
-		chunk := make([]byte, 25+1)
-		if bytesLeft > 25 {
-			copy(chunk, packetData[chunkCnt*25:chunkCnt*25+25])
-			chunk[25] = byte(chunkCnt << 2)
-		} else {
-			copy(chunk, packetData[chunkCnt*25:chunkCnt*25+bytesLeft])
-			if bytesLeft%25 == 0 {
-				chunk[25] = (1 << 7) | ((25) << 2)
-			} else {
-				chunk[25] = uint8((1 << 7) | ((bytesLeft % 25) << 2))
-			}
-		}
-		b, err := m17.ConvolutionalEncode(chunk, m17.PacketPuncturePattern, m17.PacketModeFinalBit)
-		if err != nil {
-			return fmt.Errorf("unable to encode packet: %w", err)
-		}
-		encodedBits := m17.NewPayloadBits(b)
-		rfBits := m17.InterleaveBits(encodedBits)
-		rfBits = m17.RandomizeBits(rfBits)
-		syms = m17.AppendBits(syms, rfBits)
+	for _, syms := range bursts {
 		err = m.sx1255WriteSymbols(syms)
 		if err != nil {
-			return fmt.Errorf("failed to send packet chunk: %w", err)
+			return fmt.Errorf("failed to send packet: %w", err)
 		}
-		chunkCnt++
-	}
-
-	// EOT
-	syms = m17.AppendEOT(nil)
-	err = m.sx1255WriteSymbols(syms)
-	if err != nil {
-		return fmt.Errorf("failed to send EOT: %w", err)
 	}
 
 	log.Printf("[DEBUG] SX1255 Finished TransmitPacket")
@@ -565,8 +521,6 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	if err != nil {
 		return err
 	}
-	var syms []m17.Symbol
-
 	// Another stream can take over while one is on the air: a duplex
 	// gateway repeating local RF over reflector audio. End the old stream so
 	// receivers start the new one from its LSF, not from the LICH, and
@@ -575,60 +529,32 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	m.txStreamID = sd.StreamID
 	if handover {
 		log.Printf("[DEBUG] SX1255 stream %04x takes over, sending EOT", sd.StreamID)
-		err = m.sx1255WriteSymbols(m17.AppendEOT(nil))
-		if err != nil {
-			m.stopTX()
-			return fmt.Errorf("failed to send EOT: %w", err)
-		}
 	}
-
 	if firstFrame || handover {
-		// Preamble and LSF
 		log.Printf("[DEBUG] SX1255 Sending LSF for stream %x, lsf: %v", sd.StreamID, sd.LSF)
-		if firstFrame {
-			time.Sleep(10 * time.Millisecond) // TX PA settle time
-		}
+	}
+	if firstFrame {
+		time.Sleep(10 * time.Millisecond) // TX PA settle time
+	}
+	if sd.LastFrame {
+		log.Printf("[DEBUG] SX1255 Sending EOT for stream %04x, fn %04x", sd.StreamID, sd.FrameNumber)
+	}
 
-		// Preamble
-		syms = m17.AppendPreamble(nil, m17.LSFPreamble)
+	// [EOT,] [preamble, LSF,] stream frame[, EOT]
+	bursts, err := streamFrameBursts(sd, firstFrame, handover)
+	if err != nil {
+		m.stopTX()
+		return err
+	}
+	for _, syms := range bursts {
 		err = m.sx1255WriteSymbols(syms)
 		if err != nil {
 			m.stopTX()
-			return fmt.Errorf("failed to send preamble: %w", err)
+			return fmt.Errorf("failed to send stream: %w", err)
 		}
-
-		// m17.LSF
-		syms, err = generateLSFSymbols(sd.LSF)
-		if err != nil {
-			m.stopTX()
-			return fmt.Errorf("failed to generate LSF symbols: %w", err)
-		}
-		err = m.sx1255WriteSymbols(syms)
-		if err != nil {
-			m.stopTX()
-			return fmt.Errorf("failed to send LSF: %w", err)
-		}
-	}
-
-	// Stream frame
-	syms, err = generateStreamSymbols(sd)
-	if err != nil {
-		return fmt.Errorf("failed to generate stream symbols: %w", err)
-	}
-	err = m.sx1255WriteSymbols(syms)
-	if err != nil {
-		return fmt.Errorf("failed to send stream frame: %w", err)
 	}
 
 	if sd.LastFrame {
-		// Send EOT
-		log.Printf("[DEBUG] SX1255 Sending EOT for stream %04x, fn %04x", sd.StreamID, sd.FrameNumber)
-		syms = m17.AppendEOT(nil)
-		err = m.sx1255WriteSymbols(syms)
-		if err != nil {
-			m.stopTX()
-			return fmt.Errorf("failed to send EOT: %w", err)
-		}
 		log.Printf("[DEBUG] SX1255 Finished TransmitVoiceStream")
 		m.stopTX()
 	}

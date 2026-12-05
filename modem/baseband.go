@@ -1,0 +1,356 @@
+package modem
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"sync"
+
+	"github.com/jancona/m17"
+)
+
+// Baseband here means the modulating signal of the FM transmitter, which is
+// also the receiver's FM discriminator output: a real signal whose value is
+// the instantaneous frequency deviation in Hz. M17 puts symbol +1 at +800 Hz
+// and +3 at +2400 Hz.
+//
+// The CC1200 and SX1255 modems both run through the functions in this file,
+// so driving them directly exercises the same receiver and transmitter, minus
+// the radio-specific stages on either side (the CC1200's discriminator scaling
+// and IIR filter; the SX1255's IQ channel filter, FM (de)modulator, software
+// AFC and 125 kSa/s resampling).
+
+const (
+	// BasebandSampleRate is the rate the transmitter produces and the
+	// receiver's matched filter runs at: 24 kSa/s, 5 samples per symbol.
+	BasebandSampleRate = samplesPerSecond
+
+	// SymbolDeviationHz is the deviation of symbol +1. Symbol s sits at
+	// s × SymbolDeviationHz.
+	SymbolDeviationHz = 800.0
+
+	// basebandSPS is samples per symbol at BasebandSampleRate.
+	basebandSPS = BasebandSampleRate / 4800
+
+	// maxBasebandResampleFactor bounds the interpolation and decimation
+	// factors the receiver will build a resampler for. Each factor costs
+	// that many polyphase branches of 24 taps.
+	maxBasebandResampleFactor = 125
+)
+
+// rxScalingCoeffHz scales the RRC matched-filter output of a baseband in Hz
+// so that symbols land on the ±1/±3 grid the sync detector and soft
+// demodulator expect.
+//
+// It is rxScalingCoeffSX1255 restated for Hz: that constant applies to the
+// SX1255's demodulator output in radians per sample at 25 kSa/s, and one
+// radian per sample at 25 kSa/s is 25000/2π Hz. It has not been re-tuned;
+// see rxScalingCoeffSX1255 for how it was chosen.
+const rxScalingCoeffHz = rxScalingCoeffSX1255 * 2 * math.Pi / sx1255DemodRate
+
+// basebandRXSymbols builds the receive chain shared by every software
+// demodulator in this package:
+//
+//	baseband in Hz at sampleRate
+//	→ rational resampler to 24 kSa/s (omitted when sampleRate is 24000)
+//	→ RRC matched filter, scaled to symbol units
+//
+// The output is a symbol-unit signal at 5 samples per symbol, for
+// processSymbolStream. Closing hz closes the returned channel once the chain
+// has drained.
+func basebandRXSymbols(hz chan float64, sampleRate int) (chan float32, error) {
+	return basebandRXSymbolsScaled(hz, sampleRate, rxScalingCoeffHz)
+}
+
+// basebandRXSymbolsScaled is basebandRXSymbols with the matched-filter
+// scaling exposed, so tests can sweep it.
+func basebandRXSymbolsScaled(hz chan float64, sampleRate int, scalingCoeff float64) (chan float32, error) {
+	interp, decim, err := basebandResampleRatio(sampleRate)
+	if err != nil {
+		return nil, err
+	}
+	src := hz
+	if interp != decim {
+		rs := NewRationalResampler(hz, interp, decim)
+		src = rs.Source()
+	}
+	s2s := NewSampleToSymbol(src, rrcTaps5, scalingCoeff)
+	return s2s.Source(), nil
+}
+
+// basebandResampleRatio returns interp/decim such that
+// sampleRate × interp / decim = BasebandSampleRate.
+func basebandResampleRatio(sampleRate int) (interp, decim int, err error) {
+	if sampleRate <= 0 {
+		return 0, 0, fmt.Errorf("sample rate %d: must be positive", sampleRate)
+	}
+	g := gcd(sampleRate, BasebandSampleRate)
+	interp, decim = BasebandSampleRate/g, sampleRate/g
+	if interp > maxBasebandResampleFactor || decim > maxBasebandResampleFactor {
+		return 0, 0, fmt.Errorf("sample rate %d: resampling to %d needs factors %d/%d, more than %d",
+			sampleRate, BasebandSampleRate, interp, decim, maxBasebandResampleFactor)
+	}
+	return interp, decim, nil
+}
+
+func gcd(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// FrameSink receives each frame the receiver finds: its sync type
+// (m17.LSFSync, m17.StreamSync, m17.PacketSync or m17.EOTMarker) and, except
+// for EOT, the soft bits of its payload. (*m17.Decoder).DecodeFrame is one.
+type FrameSink = func(typ uint16, softBits []m17.SoftBit)
+
+// BasebandReceiver demodulates an FM discriminator output with the same
+// receiver the CC1200 and SX1255 modems use: rational resampling to
+// 24 kSa/s, an RRC matched filter, sync search with timing recovery, and
+// soft-bit extraction. Frames go to the FrameSink, typically an
+// (*m17.Decoder).DecodeFrame.
+//
+// Input is in Hz of instantaneous frequency deviation (symbol +1 = +800 Hz).
+// There is no AFC, DC removal or polarity detection at this point in the
+// chain: a carrier offset arrives as an offset on every symbol, and inverted
+// polarity does not sync.
+//
+// The sink is called from a goroutine of the receiver's own, one frame at a
+// time. Close waits for the last call to return.
+type BasebandReceiver struct {
+	in        chan float64
+	done      chan struct{}
+	flush     int
+	closeOnce sync.Once
+}
+
+// NewBasebandReceiver starts a receiver for baseband at sampleRate samples
+// per second. 24000 is used as is; other rates are resampled to it, which
+// works for any rate whose ratio to 24000 reduces to factors of at most 125:
+// 48000, 25000, 12000, 96000 and 125000 among them. Only 24000, 25000 (as the
+// SX1255 uses) and 48000 are tested.
+func NewBasebandReceiver(sampleRate int, sink FrameSink) (*BasebandReceiver, error) {
+	if sink == nil {
+		return nil, errors.New("nil frame sink")
+	}
+	in := make(chan float64, sampleRate/10)
+	symbols, err := basebandRXSymbols(in, sampleRate)
+	if err != nil {
+		return nil, err
+	}
+	r := &BasebandReceiver{
+		in:   in,
+		done: make(chan struct{}),
+		// Enough silence to push the last real samples through the
+		// resampler and the RRC filter: 20 ms, about 100 symbols.
+		flush: sampleRate / 50,
+	}
+	go func() {
+		defer close(r.done)
+		processSymbolStream(symbols, sink, basebandSPS)
+	}()
+	return r, nil
+}
+
+// Write feeds samples, in Hz, to the receiver. It blocks while the receiver
+// catches up. It must not be called after Close.
+func (r *BasebandReceiver) Write(samples []float64) {
+	for _, s := range samples {
+		r.in <- s
+	}
+}
+
+// WriteFloat32 is Write for float32 samples.
+func (r *BasebandReceiver) WriteFloat32(samples []float32) {
+	for _, s := range samples {
+		r.in <- float64(s)
+	}
+}
+
+// Close ends the input. The receiver runs on over silence until every sample
+// written has been through the whole chain, then stops; Close returns once
+// the last frame has been delivered.
+func (r *BasebandReceiver) Close() {
+	r.closeOnce.Do(func() {
+		for range r.flush {
+			r.in <- 0
+		}
+		close(r.in)
+	})
+	<-r.done
+}
+
+// DecodeBaseband runs samples, in Hz at sampleRate, through a
+// BasebandReceiver and returns once every frame found has gone to sink.
+func DecodeBaseband(samples []float64, sampleRate int, sink FrameSink) error {
+	r, err := NewBasebandReceiver(sampleRate, sink)
+	if err != nil {
+		return err
+	}
+	r.Write(samples)
+	r.Close()
+	return nil
+}
+
+// BasebandModulator is the transmitter's pulse shaper: it turns symbols into
+// baseband in Hz of deviation at BasebandSampleRate, RRC filtered (alpha 0.5,
+// span 8 symbols) and scaled so that symbol +1 is SymbolDeviationHz at the
+// symbol centre. Filter state carries over from one Modulate call to the
+// next, so a transmission can be fed a frame at a time.
+//
+// Output lags input by the filter's delay (4 symbols, 20 samples), and
+// nothing flushes the filter at the end: as on the air today, the last
+// samples of a transmission are those of its final Modulate call.
+type BasebandModulator struct {
+	shaper *TXPulseShaper
+}
+
+// NewBasebandModulator returns a modulator with an empty filter.
+func NewBasebandModulator() *BasebandModulator {
+	return &BasebandModulator{shaper: NewTXPulseShaper(rrcTaps5, basebandSPS)}
+}
+
+// Reset empties the filter for a new transmission.
+func (b *BasebandModulator) Reset() {
+	b.shaper.Reset()
+}
+
+// Modulate returns 5 samples per symbol, in Hz.
+func (b *BasebandModulator) Modulate(symbols []m17.Symbol) []float64 {
+	out := b.shaper.Process(symbols)
+	// rrcTaps5 has a gain of sqrt(5) for the receiver; pulse shaping by
+	// zero-stuffing loses it, so restore it to put the symbol centres back
+	// at ±1/±3 before scaling to Hz.
+	for i := range out {
+		out[i] *= math.Sqrt(5)
+		out[i] *= SymbolDeviationHz
+	}
+	return out
+}
+
+// PacketBaseband returns the baseband, in Hz at BasebandSampleRate, of a
+// packet transmission as the modems send it: preamble, LSF, packet frames
+// and EOT.
+func PacketBaseband(p m17.Packet) ([]float64, error) {
+	bursts, err := packetBursts(p)
+	if err != nil {
+		return nil, err
+	}
+	return modulateBursts(bursts), nil
+}
+
+// StreamBaseband returns the baseband, in Hz at BasebandSampleRate, of a
+// stream transmission as the modems send it, one datagram at a time:
+// preamble and LSF before the first frame, each stream frame, and EOT after
+// the frame marked LastFrame. FrameNumber is sent as is, so the last frame's
+// should carry the end-of-stream bit (0x8000) too; m17.NewStreamDatagram
+// sets LastFrame from it. Should the stream ID change part way, the old
+// stream is ended with an EOT and the new one starts with its own preamble
+// and LSF, as on a repeater handing over. Datagrams after a LastFrame start
+// a new transmission in the same output, with the modulator carried over.
+func StreamBaseband(frames []m17.StreamDatagram) ([]float64, error) {
+	var out []float64
+	mod := NewBasebandModulator()
+	active := false
+	var id uint16
+	for _, sd := range frames {
+		start := !active
+		handover := active && sd.StreamID != id
+		bursts, err := streamFrameBursts(sd, start, handover)
+		if err != nil {
+			return nil, err
+		}
+		for _, b := range bursts {
+			out = append(out, mod.Modulate(b)...)
+		}
+		active, id = !sd.LastFrame, sd.StreamID
+	}
+	return out, nil
+}
+
+func modulateBursts(bursts [][]m17.Symbol) []float64 {
+	mod := NewBasebandModulator()
+	var out []float64
+	for _, b := range bursts {
+		out = append(out, mod.Modulate(b)...)
+	}
+	return out
+}
+
+// packetBursts returns the symbols of a packet transmission in the pieces
+// the modems write them: preamble, LSF, each packet frame, EOT.
+func packetBursts(p m17.Packet) ([][]m17.Symbol, error) {
+	if p.LSF == nil {
+		return nil, errors.New("packet has no LSF")
+	}
+	bursts := [][]m17.Symbol{m17.AppendPreamble(nil, m17.LSFPreamble)}
+	syms, err := generateLSFSymbols(p.LSF)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate LSF symbols: %w", err)
+	}
+	bursts = append(bursts, syms)
+
+	chunkCnt := 0
+	packetData := p.PayloadBytes()
+	for bytesLeft := len(packetData); bytesLeft > 0; bytesLeft -= 25 {
+		syms = m17.AppendSyncwordSymbols(nil, m17.PacketSync)
+		chunk := make([]byte, 25+1) // 25 bytes from the packet plus 6 bits of metadata
+		if bytesLeft > 25 {
+			// not the last chunk
+			copy(chunk, packetData[chunkCnt*25:chunkCnt*25+25])
+			chunk[25] = byte(chunkCnt << 2)
+		} else {
+			// last chunk
+			copy(chunk, packetData[chunkCnt*25:chunkCnt*25+bytesLeft])
+			//EOT bit set to 1, set counter to the amount of bytes in this (the last) chunk
+			if bytesLeft%25 == 0 {
+				chunk[25] = (1 << 7) | ((25) << 2)
+			} else {
+				chunk[25] = uint8((1 << 7) | ((bytesLeft % 25) << 2))
+			}
+		}
+		b, err := m17.ConvolutionalEncode(chunk, m17.PacketPuncturePattern, m17.PacketModeFinalBit)
+		if err != nil {
+			return nil, fmt.Errorf("unable to encode packet: %w", err)
+		}
+		encodedBits := m17.NewPayloadBits(b)
+		rfBits := m17.InterleaveBits(encodedBits)
+		rfBits = m17.RandomizeBits(rfBits)
+		bursts = append(bursts, m17.AppendBits(syms, rfBits))
+		chunkCnt++
+	}
+	return append(bursts, m17.AppendEOT(nil)), nil
+}
+
+// streamFrameBursts returns the symbols to send for one stream datagram, in
+// the pieces the modems write them. start means no stream is on the air, so
+// the frame needs a preamble and LSF; handover means another stream is, so
+// it is ended with an EOT first. After the frame marked LastFrame comes an
+// EOT.
+func streamFrameBursts(sd m17.StreamDatagram, start, handover bool) ([][]m17.Symbol, error) {
+	if sd.LSF == nil {
+		return nil, errors.New("stream datagram has no LSF")
+	}
+	var bursts [][]m17.Symbol
+	if handover {
+		bursts = append(bursts, m17.AppendEOT(nil))
+	}
+	if start || handover {
+		bursts = append(bursts, m17.AppendPreamble(nil, m17.LSFPreamble))
+		syms, err := generateLSFSymbols(sd.LSF)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate LSF symbols: %w", err)
+		}
+		bursts = append(bursts, syms)
+	}
+	syms, err := generateStreamSymbols(sd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate stream symbols: %w", err)
+	}
+	bursts = append(bursts, syms)
+	if sd.LastFrame {
+		bursts = append(bursts, m17.AppendEOT(nil))
+	}
+	return bursts, nil
+}
