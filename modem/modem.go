@@ -25,6 +25,7 @@ type Modem interface {
 // processSymbolStream reads RRC-filtered symbols from rxSymbols, detects sync bursts,
 // extracts payloads, and delivers soft bits to frameSink. Used by both CC1200 and SX1255 modems.
 // sps is the number of samples per symbol (5 for CC1200, 1 for SX1255 after max-abs decimation).
+// It returns when rxSymbols is closed and everything received has been searched.
 func processSymbolStream(rxSymbols <-chan float32, frameSink func(typ uint16, softBits []m17.SoftBit), sps int) {
 	var symbols []m17.Symbol
 
@@ -38,11 +39,32 @@ func processSymbolStream(rxSymbols <-chan float32, frameSink func(typ uint16, so
 	// diagTicker := time.NewTicker(5 * time.Second)
 	// defer diagTicker.Stop()
 
+	// A modem's rxSymbols never closes. A finite input (BasebandReceiver)
+	// does: from then on the buffer is topped up with silence, so the
+	// lookahead the sync search needs is there for the last real symbols,
+	// and the loop ends once they have all been consumed.
+	closed := false
+	realLeft := 0 // real symbols still in the buffer, once closed
+
 	for {
 		// Refill symbol buffer
-		for range bufSize - len(symbols) {
-			symbols = append(symbols, m17.Symbol(<-rxSymbols))
+		for len(symbols) < bufSize {
+			if !closed {
+				s, ok := <-rxSymbols
+				if ok {
+					symbols = append(symbols, m17.Symbol(s))
+					continue
+				}
+				closed = true
+				realLeft = len(symbols)
+			}
+			symbols = append(symbols, 0)
 		}
+		if closed && realLeft <= 0 {
+			return
+		}
+		// Every case below consumes from the front of the buffer.
+		before := len(symbols)
 
 		// Looking for a sync burst
 		// calculate euclidean norm
@@ -95,6 +117,7 @@ func processSymbolStream(rxSymbols <-chan float32, frameSink func(typ uint16, so
 			// No sync found, advance one symbol
 			symbols = symbols[1:]
 		}
+		realLeft -= before - len(symbols)
 	}
 }
 
