@@ -119,9 +119,10 @@ func NewLSF(destCall, sourceCall string, t LSFType, dt LSFDataType, can byte) (L
 		return lsf, fmt.Errorf("bad src callsign: %w", err)
 	}
 	lsf.Src = *src
-	if t == 0 {
-		// Data Type is only defined for stream mode
-		dt = 0
+	if t == LSFTypePacket {
+		// Data Type is reserved in Packet Mode (spec 3.3.1), and reserved
+		// bits are set to zero by the transmitter (3.1.2).
+		dt = LSFDataTypeReserved
 	}
 	lsf.Type[1] = (byte(t) & 0x1) | ((byte(dt) & 0x3) << 1)
 	lsf.SetCAN(can) // also sets the CRC

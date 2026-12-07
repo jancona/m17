@@ -32,7 +32,7 @@ func NewProbe() Probe {
 // payload CRCs (mrefd answers a packet with a bad CRC with an SMS saying
 // so, not an echo).
 func (p Probe) Packet(src EncodedCallsign) Packet {
-	lsf, _ := NewLSF("PARROT", "PARROT", LSFTypePacket, LSFDataTypeData, 0)
+	lsf, _ := NewLSF("PARROT", "PARROT", LSFTypePacket, LSFDataTypeReserved, 0)
 	lsf.Src = src
 	lsf.CalcCRC()
 	pkt := Packet{LSF: &lsf, Type: PacketTypeRAW, Payload: bytes.Clone(p.tag)}

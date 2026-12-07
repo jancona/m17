@@ -273,3 +273,33 @@ func TestPacketDecodeSpecifier4Byte(t *testing.T) {
 		t.Errorf("data %x, want %x", data, wantData)
 	}
 }
+
+// Spec 3.3.1, Packet LSF TYPE: Packet/Stream 0, Data Type reserved,
+// Encryption Type none, Encryption Subtype the META type (none here),
+// Signed Stream reserved, then the CAN. Reserved bits are zero (3.1.2).
+func TestNewPacketLSFType(t *testing.T) {
+	p, err := NewPacket("@ALL", "W1AW", PacketTypeSMS, []byte("hi\x00"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.LSF.Type != [2]byte{0, 0} {
+		t.Errorf("NewPacket LSF TYPE % x, want 00 00", p.LSF.Type)
+	}
+	if !p.LSF.CheckCRC() {
+		t.Error("NewPacket LSF CRC is wrong")
+	}
+	pr := NewProbe().Packet(EncodedCallsign{})
+	if pr.LSF.Type != [2]byte{0, 0} {
+		t.Errorf("Probe LSF TYPE % x, want 00 00", pr.LSF.Type)
+	}
+	// NewLSF zeroes the Data Type of a packet LSF whatever it is given.
+	for dt := LSFDataTypeReserved; dt <= LSFDataTypeVoiceData; dt++ {
+		l, err := NewLSF("@ALL", "W1AW", LSFTypePacket, dt, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.DataType() != LSFDataTypeReserved || l.Type != [2]byte{0, 0} {
+			t.Errorf("NewLSF(packet, data type %d) TYPE % x, want 00 00", dt, l.Type)
+		}
+	}
+}

@@ -134,7 +134,7 @@ func NewPacket(dst, src string, t PacketType, data []byte) (*Packet, error) {
 	if _, err := AppendPacketType(nil, t); err != nil {
 		return nil, err
 	}
-	lsf, err := NewLSF(dst, src, LSFTypePacket, LSFDataTypeData, 0)
+	lsf, err := NewLSF(dst, src, LSFTypePacket, LSFDataTypeReserved, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create LSF for Packet: %w", err)
 	}
