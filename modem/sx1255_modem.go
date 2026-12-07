@@ -114,7 +114,8 @@ type SX1255 struct {
 	txState int         // txIdleSX1255, txPacketSX1255 or txStreamSX1255  (protected by mutexs above)
 	txTimer *time.Timer // safety timeout to disable TX PA
 
-	txStreamID uint16 // stream being transmitted; only TransmitVoiceStream uses it
+	txStreamID uint16      // stream being transmitted; only TransmitVoiceStream uses it
+	txLICH     lichCounter // its LICH_CNT; only TransmitVoiceStream uses it
 
 	// duplex leaves RX running during TX. Without it, captureLoop drops
 	// samples taken before rxMutedUntil (Unix nanoseconds): startTX sets it to
@@ -541,7 +542,10 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	}
 
 	// [EOT,] [preamble, LSF,] stream frame[, EOT]
-	bursts, err := streamFrameBursts(sd, firstFrame, handover)
+	if firstFrame || handover {
+		m.txLICH = 0
+	}
+	bursts, err := streamFrameBursts(sd, firstFrame, handover, m.txLICH.next())
 	if err != nil {
 		m.stopTX()
 		return err

@@ -250,20 +250,31 @@ func PacketBaseband(p m17.Packet) ([]float64, error) {
 // and LSF, as on a repeater handing over. Datagrams after a LastFrame start
 // a new transmission in the same output, with the modulator carried over.
 func StreamBaseband(frames []m17.StreamDatagram) ([]float64, error) {
-	var out []float64
-	mod := NewBasebandModulator()
+	bursts, err := streamBursts(frames)
+	if err != nil {
+		return nil, err
+	}
+	return modulateBursts(bursts), nil
+}
+
+// streamBursts returns the symbols StreamBaseband modulates, in the pieces
+// the modems write them.
+func streamBursts(frames []m17.StreamDatagram) ([][]m17.Symbol, error) {
+	var out [][]m17.Symbol
 	active := false
 	var id uint16
+	var lich lichCounter
 	for _, sd := range frames {
 		start := !active
 		handover := active && sd.StreamID != id
-		bursts, err := streamFrameBursts(sd, start, handover)
+		if start || handover {
+			lich = 0
+		}
+		bursts, err := streamFrameBursts(sd, start, handover, lich.next())
 		if err != nil {
 			return nil, err
 		}
-		for _, b := range bursts {
-			out = append(out, mod.Modulate(b)...)
-		}
+		out = append(out, bursts...)
 		active, id = !sd.LastFrame, sd.StreamID
 	}
 	return out, nil
@@ -330,8 +341,8 @@ func packetBursts(p m17.Packet) ([][]m17.Symbol, error) {
 // the pieces the modems write them. start means no stream is on the air, so
 // the frame needs a preamble and LSF; handover means another stream is, so
 // it is ended with an EOT first. After the frame marked LastFrame comes an
-// EOT.
-func streamFrameBursts(sd m17.StreamDatagram, start, handover bool) ([][]m17.Symbol, error) {
+// EOT. lichCnt is the frame's LICH_CNT, from the stream's lichCounter.
+func streamFrameBursts(sd m17.StreamDatagram, start, handover bool, lichCnt int) ([][]m17.Symbol, error) {
 	if sd.LSF == nil {
 		return nil, errors.New("stream datagram has no LSF")
 	}
@@ -347,7 +358,7 @@ func streamFrameBursts(sd m17.StreamDatagram, start, handover bool) ([][]m17.Sym
 		}
 		bursts = append(bursts, syms)
 	}
-	syms, err := generateStreamSymbols(sd)
+	syms, err := generateStreamSymbols(sd, lichCnt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate stream symbols: %w", err)
 	}
