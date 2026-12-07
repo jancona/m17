@@ -11,7 +11,7 @@ import (
 
 	"github.com/jancona/m17"
 
-	"github.com/yobert/alsa"
+	"github.com/jancona/alsa"
 	"gopkg.in/ini.v1"
 )
 
