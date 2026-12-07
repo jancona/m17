@@ -199,9 +199,13 @@ func DecodeBaseband(samples []float64, sampleRate int, sink FrameSink) error {
 // symbol centre. Filter state carries over from one Modulate call to the
 // next, so a transmission can be fed a frame at a time.
 //
-// Output lags input by the filter's delay (4 symbols, 20 samples), and
-// nothing flushes the filter at the end: as on the air today, the last
-// samples of a transmission are those of its final Modulate call.
+// Output lags input by the filter's delay (4 symbols, 20 samples). A call
+// whose symbols end with the EoT marker (M17 spec §1.4.5) ends the
+// transmission: the modulator then flushes the filter, so the output also
+// carries the marker's last symbols through the filter's tail (8 more
+// symbols, 40 samples, the last 4 of them zero), and empties it for the next
+// transmission. Every transmitter ends with an EoT, so none has to remember
+// to flush.
 type BasebandModulator struct {
 	shaper *TXPulseShaper
 }
@@ -216,9 +220,13 @@ func (b *BasebandModulator) Reset() {
 	b.shaper.Reset()
 }
 
-// Modulate returns 5 samples per symbol, in Hz.
+// Modulate returns 5 samples per symbol, in Hz. If symbols end with the EoT
+// marker, the filter's tail follows them and the filter is emptied.
 func (b *BasebandModulator) Modulate(symbols []m17.Symbol) []float64 {
 	out := b.shaper.Process(symbols)
+	if endsWithEOT(symbols) {
+		out = append(out, b.shaper.Flush()...)
+	}
 	// rrcTaps5 has a gain of sqrt(5) for the receiver; pulse shaping by
 	// zero-stuffing loses it, so restore it to put the symbol centres back
 	// at ±1/±3 before scaling to Hz.
@@ -227,6 +235,21 @@ func (b *BasebandModulator) Modulate(symbols []m17.Symbol) []float64 {
 		out[i] *= SymbolDeviationHz
 	}
 	return out
+}
+
+// endsWithEOT reports whether symbols end with a whole EoT marker. Random
+// payload ending with the marker's 192 symbols is not a practical concern.
+func endsWithEOT(symbols []m17.Symbol) bool {
+	if len(symbols) < m17.SymbolsPerFrame {
+		return false
+	}
+	tail := symbols[len(symbols)-m17.SymbolsPerFrame:]
+	for i, s := range tail {
+		if s != m17.EOTSymbols[i%len(m17.EOTSymbols)] {
+			return false
+		}
+	}
+	return true
 }
 
 // PacketBaseband returns the baseband, in Hz at BasebandSampleRate, of a
