@@ -234,16 +234,13 @@ func decodeIQ(iqs []complex128, pipe func(chan complex128) chan float32) (lsf, p
 	}
 	need := 2*(m17.SymbolsPerFrame*sps) + 16*sps
 	for off := 0; off+need < len(syms); {
-		dist, typ := m17.SyncDistance(syms, off, sps)
-		thr := float32(5.0)
-		if typ == m17.LSFSync || typ == m17.EOTMarker {
-			thr = 4.5
-		}
+		dist, typ, dc := syncDistance(syms, off, sps)
+		thr := syncThreshold(typ)
 		if dist >= thr {
 			off++
 			continue
 		}
-		rest, pld, _ := extractPayload(dist, typ, syms[off:], sps)
+		rest, pld, _ := extractPayload(dist, dc, typ, syms[off:], sps)
 		dec.DecodeFrame(typ, pld)
 		off += len(syms[off:]) - len(rest)
 	}

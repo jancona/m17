@@ -66,9 +66,9 @@ func processSymbolStream(rxSymbols <-chan float32, frameSink func(typ uint16, so
 		// Every case below consumes from the front of the buffer.
 		before := len(symbols)
 
-		// Looking for a sync burst
-		// calculate euclidean norm
-		dist, typ := m17.SyncDistance(symbols, 0, sps)
+		// Looking for a sync burst: Euclidean distance to each pattern,
+		// with the carrier offset fitted out (dc, in symbol units)
+		dist, typ, dc := syncDistance(symbols, 0, sps)
 
 		// // Track minimum distance for diagnostics
 		// if dist < minDist {
@@ -88,28 +88,28 @@ func processSymbolStream(rxSymbols <-chan float32, frameSink func(typ uint16, so
 		// 	case m17.EOTMarker:
 		// 		typName = "EOT"
 		// 	}
-		// 	log.Printf("[DEBUG] sync: minDist=%.2f type=%s (thresholds: LSF/EOT<4.5, Stream/Pkt<5.0)", minDist, typName)
+		// 	log.Printf("[DEBUG] sync: minDist=%.2f type=%s (thresholds: see syncThreshold)", minDist, typName)
 		// 	minDist = 999
 		// default:
 		// }
 
 		switch {
-		case typ == m17.LSFSync && dist < 4.5:
+		case typ == m17.LSFSync && dist < syncThreshold(typ):
 			var pld []m17.SoftBit
-			symbols, pld, _ = extractPayload(dist, typ, symbols, sps)
+			symbols, pld, _ = extractPayload(dist, dc, typ, symbols, sps)
 			frameSink(typ, pld)
 
-		case typ == m17.PacketSync && dist < 5.0:
+		case typ == m17.PacketSync && dist < syncThreshold(typ):
 			var pld []m17.SoftBit
-			symbols, pld, _ = extractPayload(dist, typ, symbols, sps)
+			symbols, pld, _ = extractPayload(dist, dc, typ, symbols, sps)
 			frameSink(typ, pld)
 
-		case typ == m17.StreamSync && dist < 5.0:
+		case typ == m17.StreamSync && dist < syncThreshold(typ):
 			var pld []m17.SoftBit
-			symbols, pld, _ = extractPayload(dist, typ, symbols, sps)
+			symbols, pld, _ = extractPayload(dist, dc, typ, symbols, sps)
 			frameSink(typ, pld)
 
-		case typ == m17.EOTMarker && dist < 4.5:
+		case typ == m17.EOTMarker && dist < syncThreshold(typ):
 			symbols = symbols[16*sps:]
 			frameSink(typ, nil)
 
@@ -121,12 +121,18 @@ func processSymbolStream(rxSymbols <-chan float32, frameSink func(typ uint16, so
 	}
 }
 
-func extractPayload(dist float32, typ uint16, symbols []m17.Symbol, sps int) ([]m17.Symbol, []m17.SoftBit, float32) {
+// extractPayload takes the frame whose sync was found at the front of
+// symbols, at distance dist with offset dc fitted. It refines the timing over
+// the next sps/2 samples, removes the offset fitted there from the payload,
+// and returns the symbols after the frame (less some lookahead), the
+// payload's soft bits and the final sync distance.
+func extractPayload(dist float32, dc float64, typ uint16, symbols []m17.Symbol, sps int) ([]m17.Symbol, []m17.SoftBit, float32) {
 	offset := 0
 	for i := range sps / 2 {
-		d, t := m17.SyncDistance(symbols, i+1, sps)
+		d, t, c := syncDistance(symbols, i+1, sps)
 		if t == typ && d < dist {
 			dist = d
+			dc = c
 			offset = i + 1
 		}
 	}
@@ -136,7 +142,7 @@ func extractPayload(dist float32, typ uint16, symbols []m17.Symbol, sps int) ([]
 	symbols = symbols[16*sps:]
 	pld := make([]m17.Symbol, m17.SymbolsPerPayload)
 	for i := range pld {
-		pld[i] = symbols[i*sps]
+		pld[i] = symbols[i*sps] - m17.Symbol(dc)
 	}
 	softBits := m17.CalcSoftbits(pld)
 	// skip by most, but not all of the payload
