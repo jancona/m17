@@ -291,6 +291,9 @@ func packetBursts(p m17.Packet) ([][]m17.Symbol, error) {
 	}
 	bursts = append(bursts, syms)
 
+	if _, err := m17.AppendPacketType(nil, p.Type); err != nil {
+		return nil, err
+	}
 	chunkCnt := 0
 	packetData := p.PayloadBytes()
 	for bytesLeft := len(packetData); bytesLeft > 0; bytesLeft -= 25 {

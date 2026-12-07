@@ -1115,6 +1115,9 @@ func (m *MMDVM) TransmitPacket(p m17.Packet) error {
 		return fmt.Errorf("failed to send packet LSF: %w", err)
 	}
 
+	if _, err := m17.AppendPacketType(nil, p.Type); err != nil {
+		return err
+	}
 	chunkCnt := 0
 	packetData := p.PayloadBytes()
 	for bytesLeft := len(packetData); bytesLeft > 0; bytesLeft -= 25 {
