@@ -112,8 +112,9 @@ type FrameSink = func(typ uint16, softBits []m17.SoftBit)
 // (*m17.Decoder).DecodeFrame.
 //
 // Input is in Hz of instantaneous frequency deviation (symbol +1 = +800 Hz).
-// There is no AFC, DC removal or polarity detection at this point in the
-// chain: a carrier offset arrives as an offset on every symbol, and inverted
+// A carrier frequency offset arrives as a constant on every symbol; the sync
+// detector measures it on each frame's sync word and removes it from that
+// frame, up to about ±3000 Hz. There is no polarity detection: inverted
 // polarity does not sync.
 //
 // The sink is called from a goroutine of the receiver's own, one frame at a

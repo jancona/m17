@@ -124,19 +124,16 @@ func TestSX1255Capture(t *testing.T) {
 	// Advance one sample at a time, as processSymbolStream does: the symbol
 	// phase is unknown, and stepping by sps would only ever test phase 0.
 	for off := 0; off+need < len(syms); off++ {
-		dist, typ := m17.SyncDistance(syms, off, sps)
+		dist, typ, _ := syncDistance(syms, off, sps)
 		if dist < best {
 			best = dist
 		}
-		thr := float32(5.0)
-		if typ == m17.LSFSync || typ == m17.EOTMarker {
-			thr = 4.5
-		}
+		thr := syncThreshold(typ)
 		if dist < thr {
 			hist[typ]++
 		}
 	}
-	t.Logf("best sync distance seen: %.3f (thresholds: LSF/EOT 4.5, Stream/Packet 5.0)", best)
+	t.Logf("best sync distance seen: %.3f (thresholds: LSF %.1f, EOT %.1f, Stream/Packet %.1f)", best, lsfSyncThreshold, eotSyncThreshold, streamSyncThreshold)
 	t.Logf("syncs accepted: LSF=%d Stream=%d Packet=%d EOT=%d",
 		hist[m17.LSFSync], hist[m17.StreamSync], hist[m17.PacketSync], hist[m17.EOTMarker])
 
@@ -293,16 +290,13 @@ func TestSX1255CaptureDecode(t *testing.T) {
 	}
 	need := 2*(m17.SymbolsPerFrame*sps) + 16*sps
 	for off := 0; off+need < len(syms); {
-		dist, typ := m17.SyncDistance(syms, off, sps)
-		thr := float32(5.0)
-		if typ == m17.LSFSync || typ == m17.EOTMarker {
-			thr = 4.5
-		}
+		dist, typ, dc := syncDistance(syms, off, sps)
+		thr := syncThreshold(typ)
 		if dist >= thr {
 			off++ // no sync here; advance one sample, as production does
 			continue
 		}
-		rest, pld, _ := extractPayload(dist, typ, syms[off:], sps)
+		rest, pld, _ := extractPayload(dist, dc, typ, syms[off:], sps)
 		dec.DecodeFrame(typ, pld)
 		off += len(syms[off:]) - len(rest)
 	}
@@ -322,14 +316,11 @@ func scanSyncs(syms []m17.Symbol, sps int) (accepted int, best float32) {
 	// One sample at a time, matching processSymbolStream: stepping by sps would
 	// only ever sample symbol phase 0 and miss every other alignment.
 	for off := 0; off+need < len(syms); off++ {
-		dist, typ := m17.SyncDistance(syms, off, sps)
+		dist, typ, _ := syncDistance(syms, off, sps)
 		if dist < best {
 			best = dist
 		}
-		thr := float32(5.0)
-		if typ == m17.LSFSync || typ == m17.EOTMarker {
-			thr = 4.5
-		}
+		thr := syncThreshold(typ)
 		if dist < thr {
 			accepted++
 		}

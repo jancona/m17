@@ -2,7 +2,9 @@ package modem
 
 import (
 	"bytes"
+	"fmt"
 	"math"
+	"math/rand"
 	"slices"
 	"sync"
 	"testing"
@@ -369,6 +371,109 @@ func TestBasebandModulatorEOTFlush(t *testing.T) {
 	// A batch without an EoT gets no tail.
 	if got := len(first); got != 5*len(pre) {
 		t.Errorf("preamble gave %d samples, want %d", got, 5*len(pre))
+	}
+}
+
+// A carrier frequency offset is a constant after the discriminator. The
+// receiver decodes stream and packet transmissions complete and correct
+// across ±3000 Hz, at 24 and 48 kSa/s, with some noise added.
+func TestBasebandCarrierOffset(t *testing.T) {
+	sds := testStream(t, 4)
+	voice, err := StreamBaseband(sds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := testPacket(t)
+	packet, err := PacketBaseband(*p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := func(bb []float64) []float64 {
+		in := append(silence(10, BasebandSampleRate), bb...)
+		return append(in, silence(10, BasebandSampleRate)...)
+	}
+	voice, packet = pad(voice), pad(packet)
+	rng := rand.New(rand.NewSource(1))
+	for _, rate := range []int{24000, 48000} {
+		v, pk := atRate(t, voice, rate), atRate(t, packet, rate)
+		for hz := -3000.0; hz <= 3000; hz += 500 {
+			t.Run(fmt.Sprintf("%d/%+.0fHz", rate, hz), func(t *testing.T) {
+				shift := func(bb []float64) []float64 {
+					out := make([]float64, len(bb))
+					for i, x := range bb {
+						out[i] = x + hz + 200*rng.NormFloat64()
+					}
+					return out
+				}
+				var r rxResult
+				if err := DecodeBaseband(shift(v), rate, r.decoder().DecodeFrame); err != nil {
+					t.Fatal(err)
+				}
+				if len(r.lsfs) != 1 || len(r.fns) != len(sds) || r.eots != 1 {
+					t.Fatalf("voice: %d LSFs, frames %v, %d EOTs; want 1, %d, 1", len(r.lsfs), r.fns, r.eots, len(sds))
+				}
+				for i, sd := range sds {
+					if r.fns[i] != sd.FrameNumber || !bytes.Equal(r.payloads[i], sd.Payload[:]) {
+						t.Errorf("voice frame %d: fn %04x payload % x, want %04x % x", i, r.fns[i], r.payloads[i], sd.FrameNumber, sd.Payload)
+					}
+				}
+				r = rxResult{}
+				if err := DecodeBaseband(shift(pk), rate, r.decoder().DecodeFrame); err != nil {
+					t.Fatal(err)
+				}
+				if len(r.packets) != 1 || !bytes.Equal(r.packets[0], p.PayloadBytes()) {
+					t.Errorf("packet: decoded %d packets, want 1 matching", len(r.packets))
+				}
+			})
+		}
+	}
+}
+
+// Removing the carrier offset leaves sync detection less to go on, the EOT
+// marker most of all. Neither noise nor 4FSK data with no sync in it, at any
+// offset, gives a false EOT.
+func TestBasebandNoFalseSync(t *testing.T) {
+	if testing.Short() {
+		t.Skip("decodes 4 minutes of baseband")
+	}
+	rng := rand.New(rand.NewSource(1))
+	const seconds = 60
+	noise := make([]float64, BasebandSampleRate*seconds)
+	for i := range noise {
+		noise[i] = 1500 * rng.NormFloat64()
+	}
+	levels := []m17.Symbol{-3, -1, 1, 3}
+	syms := make([]m17.Symbol, 4800*seconds)
+	for i := range syms {
+		syms[i] = levels[rng.Intn(len(levels))]
+	}
+	data := NewBasebandModulator().Modulate(syms)
+	plus := func(bb []float64, hz float64) []float64 {
+		out := make([]float64, len(bb))
+		for i, x := range bb {
+			out[i] = x + hz
+		}
+		return out
+	}
+	for _, sig := range []struct {
+		name string
+		bb   []float64
+	}{
+		{"noise", noise},
+		{"4FSK", data},
+		{"4FSK+1500Hz", plus(data, 1500)},
+		{"4FSK-2500Hz", plus(data, -2500)},
+	} {
+		counts := map[uint16]int{}
+		err := DecodeBaseband(sig.bb, BasebandSampleRate, func(typ uint16, _ []m17.SoftBit) { counts[typ]++ })
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s, %d s: LSF %d, stream %d, packet %d, EOT %d sync candidates", sig.name, seconds,
+			counts[m17.LSFSync], counts[m17.StreamSync], counts[m17.PacketSync], counts[m17.EOTMarker])
+		if counts[m17.EOTMarker] > 0 {
+			t.Errorf("%s: %d false EOTs", sig.name, counts[m17.EOTMarker])
+		}
 	}
 }
 
