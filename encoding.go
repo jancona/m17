@@ -47,8 +47,8 @@ var CallsignRegex = regexp.MustCompile(`([a-zA-Z0-9]{1,3}/)?[a-zA-Z0-9]{1,3}[0-9
 // EncodeCallsign encodes callsign as an M17 address (spec Appendix A.2): the
 // base-40 value of up to 9 characters of the M17 alphabet (space, A-Z, 0-9,
 // '-', '/', '.'), first character least significant. Lowercase letters are
-// uppercased. Trailing spaces don't change the address, and a string of only
-// spaces encodes to 0, which A.3 reserves.
+// uppercased. Trailing spaces don't change the address, and the empty string
+// and a string of only spaces encode to 0, which A.3 reserves.
 //
 // The string need not look like a callsign: A.2 lets applications use other
 // strings, such as ECHO or UNLINK. To check that a person typed a callsign,
@@ -60,12 +60,9 @@ var CallsignRegex = regexp.MustCompile(`([a-zA-Z0-9]{1,3}/)?[a-zA-Z0-9]{1,3}[0-9
 // encodes the rest of it above the standard range, at 40^9 plus its value.
 // The # room range is a convention of this library, not part of spec 2.1.1.
 //
-// The empty string, a string over 9 bytes, a '#' alone and any character
-// outside the alphabet are errors.
+// A string over 9 bytes, a '#' alone and any character outside the alphabet
+// are errors.
 func EncodeCallsign(callsign string) (*EncodedCallsign, error) {
-	if callsign == "" {
-		return nil, errors.New("callsign is empty")
-	}
 	if len(callsign) > MaxCallsignLen {
 		return nil, fmt.Errorf("callsign '%s' too long, max %d", callsign, MaxCallsignLen)
 	}
@@ -74,7 +71,7 @@ func EncodeCallsign(callsign string) (*EncodedCallsign, error) {
 		return &EncodedDestinationAllBytes, nil
 	}
 	start := 0
-	if callsign[0] == '#' {
+	if strings.HasPrefix(callsign, "#") {
 		start = 1
 		if len(callsign) == 1 {
 			return nil, fmt.Errorf("room name '%s' is not valid", callsign)

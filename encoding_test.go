@@ -284,9 +284,19 @@ func TestIsBroadcast(t *testing.T) {
 	}
 }
 
+// TestEncodeEmptyCallsign: the empty string encodes to the reserved address
+// 0, like a string of only spaces (A.2), and ValidateCallsign rejects it.
 func TestEncodeEmptyCallsign(t *testing.T) {
-	if _, err := EncodeCallsign(""); err == nil {
-		t.Error("EncodeCallsign(\"\") succeeded")
+	for _, cs := range []string{"", " ", "         "} {
+		e, err := EncodeCallsign(cs)
+		if err != nil {
+			t.Errorf("EncodeCallsign(%q): %v", cs, err)
+		} else if *e != (EncodedCallsign{}) {
+			t.Errorf("EncodeCallsign(%q) = %x, want 0", cs, e[:])
+		}
+		if ValidateCallsign(cs) == nil {
+			t.Errorf("ValidateCallsign(%q) passed", cs)
+		}
 	}
 }
 
@@ -320,7 +330,7 @@ func TestEncodeCallsignVectors(t *testing.T) {
 }
 
 func TestEncodeCallsignErrors(t *testing.T) {
-	for _, cs := range []string{"", "#", "ABCDEFGHIJ", "#ABCDEFGHI", "N1ADJ*", "A_B", "@FOO", "A#B", "ÀB"} {
+	for _, cs := range []string{"#", "ABCDEFGHIJ", "#ABCDEFGHI", "N1ADJ*", "A_B", "@FOO", "A#B", "ÀB"} {
 		if e, err := EncodeCallsign(cs); err == nil {
 			t.Errorf("EncodeCallsign(%q) = %x, want an error", cs, e[:])
 		}
