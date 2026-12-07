@@ -145,7 +145,7 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 	modemCfg := cfg.Section("Modem")
 
 	callsign = m17.NormalizeCallsignModule(callsign)
-	_, callsignErr := m17.EncodeCallsign(callsign)
+	callsignErr := m17.ValidateCallsign(callsign)
 	if callsign == "" {
 		callsignErr = errors.New("configured Callsign must be set")
 	}
@@ -504,6 +504,9 @@ func NewGateway(cfg config, modem modem.Modem) (*Gateway, error) {
 		g.Port = h.Port
 		log.Printf("[DEBUG] Connecting to %s, %s:%d, module %s", g.Name, g.Server, g.Port, g.Module)
 		g.report().link(linkLinking, reasonStartup, g.Name, moduleByte(g.Module))
+		if err := inet.ValidateReflector(g.Name, g.Module); err != nil {
+			return nil, fmt.Errorf("error creating client: bad name/module: %v", err)
+		}
 		g.inetClient, err = inet.NewClient(g.Name, g.Server, g.Port, g.Module, cfg.callsign, g.linkEvent,
 			g.queuePacket, g.TransmitVoiceStream)
 		if err != nil {

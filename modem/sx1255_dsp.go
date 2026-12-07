@@ -455,6 +455,17 @@ func (p *TXPulseShaper) Reset() {
 	p.delayIdx = 0
 }
 
+// Flush returns the rest of the filter's output, as if zero symbols followed
+// the last one until every tap had passed it, and then empties the filter. It
+// returns whole symbols' worth of samples, so later output stays on the
+// symbol grid; samples past the last tap are zero.
+func (p *TXPulseShaper) Flush() []float64 {
+	n := (len(p.rrcTaps) - 1 + p.samplesPerSymbol - 1) / p.samplesPerSymbol
+	out := p.Process(make([]m17.Symbol, n))
+	p.Reset()
+	return out
+}
+
 // Process converts a batch of symbols to pulse-shaped baseband samples.
 // Output length = len(symbols) * samplesPerSymbol.
 func (p *TXPulseShaper) Process(symbols []m17.Symbol) []float64 {

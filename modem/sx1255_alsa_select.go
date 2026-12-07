@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/yobert/alsa"
+	"github.com/jancona/alsa"
 )
 
 // alsaCandidate describes one ALSA PCM device for device selection. It holds

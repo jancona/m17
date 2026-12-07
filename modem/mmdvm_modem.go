@@ -152,10 +152,11 @@ type MMDVM struct {
 	ident           string
 	// end protected by mutex
 
-	// Stream being transmitted, and whether it is still open (its last frame
-	// not yet sent). Only TransmitVoiceStream uses them.
+	// Stream being transmitted, whether it is still open (its last frame
+	// not yet sent), and its LICH_CNT. Only TransmitVoiceStream uses them.
 	txStreamID   uint16
 	txStreamOpen bool
+	txLICH       lichCounter
 
 	capabilities    [2]byte
 	hwType          byte
@@ -1115,6 +1116,9 @@ func (m *MMDVM) TransmitPacket(p m17.Packet) error {
 		return fmt.Errorf("failed to send packet LSF: %w", err)
 	}
 
+	if _, err := m17.AppendPacketType(nil, p.Type); err != nil {
+		return err
+	}
 	chunkCnt := 0
 	packetData := p.PayloadBytes()
 	for bytesLeft := len(packetData); bytesLeft > 0; bytesLeft -= 25 {
@@ -1232,10 +1236,11 @@ func (m *MMDVM) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		if err != nil {
 			return fmt.Errorf("failed to send stream LSF: %w", err)
 		}
+		m.txLICH = 0
 	}
 	m.txStreamID = sd.StreamID
 	m.txStreamOpen = !sd.LastFrame
-	bits, err = generateStreamBits(sd)
+	bits, err = generateStreamBits(sd, m.txLICH.next())
 	if err != nil {
 		return fmt.Errorf("failed to generate stream bits: %w", err)
 	}

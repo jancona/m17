@@ -13,8 +13,8 @@ require (
 	github.com/go-zeromq/zmq4 v0.17.0
 	github.com/hessu/go-aprs-fap v0.0.7
 	github.com/icza/gog v0.0.0-20241010132004-5da24f18211d
+	github.com/jancona/alsa v0.1.0
 	github.com/warthog618/go-gpiocdev v0.9.1
-	github.com/yobert/alsa v0.0.0-20230126204319-85bb7ee02e5b
 	go.bug.st/serial v1.6.2
 	golang.org/x/sys v0.48.0
 	gopkg.in/ini.v1 v1.67.0
@@ -58,5 +58,3 @@ require (
 	golang.org/x/text v0.42.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-replace github.com/yobert/alsa => github.com/jancona/alsa v0.0.0-20260224125037-816157b04153

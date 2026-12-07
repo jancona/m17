@@ -168,6 +168,14 @@ func (s *m17Server) send(ch *channel, text string) {
 	// s.inetClient.SendSMS(ch.name, s.callsign, text)
 	// Add a trailing NUL
 	msg := append([]byte(text), 0)
+	if err := m17.ValidateCallsign(ch.name); err != nil {
+		fmt.Printf("Error creating Packet: bad dst callsign: %v\n", err)
+		return
+	}
+	if err := m17.ValidateCallsign(s.callsign); err != nil {
+		fmt.Printf("Error creating Packet: bad src callsign: %v\n", err)
+		return
+	}
 	p, err := m17.NewPacket(ch.name, s.callsign, m17.PacketTypeSMS, []byte(msg))
 	if err != nil {
 		fmt.Printf("Error creating Packet: %v\n", err)
@@ -241,6 +249,14 @@ func (s *m17Server) login(prefix string, u *ui) {
 func (s *m17Server) doConnect(name string, server string, port uint, module string, u *ui) {
 	var err error
 	log.Printf("Connecting to %s, %s:%d %s, callsign %s", name, server, port, module, s.callsign)
+	if err := m17.ValidateCallsign(s.callsign); err != nil {
+		log.Printf("fail to connect create client: bad callsign %s: %v", s.callsign, err)
+		return
+	}
+	if err := inet.ValidateReflector(name, module); err != nil {
+		log.Printf("fail to connect create client: bad name/module: %v", err)
+		return
+	}
 	s.inetClient, err = inet.NewClient(name, server, port, module, s.callsign, nil, s.handleM17, nil)
 	if err != nil {
 		log.Printf("fail to connect create client: %v", err)

@@ -181,8 +181,9 @@ type CC1200 struct {
 	frameSink func(typ uint16, softBits []m17.SoftBit)
 
 	mutex      sync.Mutex
-	txState    int    // protected by mutex
-	txStreamID uint16 // stream being transmitted; only TransmitVoiceStream uses it
+	txState    int         // protected by mutex
+	txStreamID uint16      // stream being transmitted; only TransmitVoiceStream uses it
+	txLICH     lichCounter // its LICH_CNT; only TransmitVoiceStream uses it
 	txTimer    *time.Timer
 	cmdSource  chan commandV2
 	nRST       gpioLine
@@ -564,7 +565,10 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		log.Printf("[DEBUG] Sending EOT for stream %04x, fn %04x", sd.StreamID, sd.FrameNumber)
 	}
 	// [EOT,] [preamble, LSF,] stream frame[, EOT]
-	bursts, err := streamFrameBursts(sd, firstFrame, handover)
+	if firstFrame || handover {
+		m.txLICH = 0
+	}
+	bursts, err := streamFrameBursts(sd, firstFrame, handover, m.txLICH.next())
 	if err != nil {
 		return err
 	}

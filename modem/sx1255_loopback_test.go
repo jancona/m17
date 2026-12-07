@@ -34,9 +34,10 @@ func TestSX1255Loopback(t *testing.T) {
 		t.Fatalf("generateLSFSymbols: %v", err)
 	}
 	syms = append(syms, lsfSyms...)
+	var lich lichCounter
 	for fn := range uint16(40) {
 		sd := m17.NewStreamDatagram(0x1234, fn, &lsf, make([]byte, 16))
-		s, err := generateStreamSymbols(sd)
+		s, err := generateStreamSymbols(sd, lich.next())
 		if err != nil {
 			t.Fatalf("generateStreamSymbols: %v", err)
 		}

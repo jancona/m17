@@ -3,6 +3,7 @@ package modem
 import (
 	"bytes"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 
@@ -106,9 +107,10 @@ func TestBasebandPacketLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PacketBaseband: %v", err)
 	}
-	// preamble + LSF + 4 packet frames + EOT, 5 samples per symbol
+	// preamble + LSF + 4 packet frames + EOT, 5 samples per symbol, and the
+	// filter's tail
 	frames := 2 + (len(p.PayloadBytes())+24)/25 + 1
-	if want := frames * m17.SymbolsPerFrame * 5; len(bb) != want {
+	if want := frames*m17.SymbolsPerFrame*5 + eotTail; len(bb) != want {
 		t.Errorf("baseband is %d samples, want %d", len(bb), want)
 	}
 	for _, rate := range []int{24000, 25000, 48000} {
@@ -135,8 +137,8 @@ func TestBasebandStreamLoopback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StreamBaseband: %v", err)
 	}
-	// preamble + LSF + 8 frames + EOT
-	if want := 11 * m17.SymbolsPerFrame * 5; len(bb) != want {
+	// preamble + LSF + 8 frames + EOT, and the filter's tail
+	if want := 11*m17.SymbolsPerFrame*5 + eotTail; len(bb) != want {
 		t.Errorf("baseband is %d samples, want %d", len(bb), want)
 	}
 	for _, rate := range []int{24000, 25000, 48000} {
@@ -294,8 +296,8 @@ func TestStreamBasebandHandover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// [pre, LSF, 3 frames] [EOT, pre, LSF, 2 frames, EOT]
-	if want := 11 * m17.SymbolsPerFrame * 5; len(bb) != want {
+	// [pre, LSF, 3 frames] [EOT, tail, pre, LSF, 2 frames, EOT, tail]
+	if want := 11*m17.SymbolsPerFrame*5 + 2*eotTail; len(bb) != want {
 		t.Errorf("baseband is %d samples, want %d", len(bb), want)
 	}
 	var r rxResult
@@ -304,6 +306,69 @@ func TestStreamBasebandHandover(t *testing.T) {
 	}
 	if len(r.lsfs) != 2 || len(r.fns) != 5 {
 		t.Errorf("decoded %d LSFs and %d frames, want 2 and 5", len(r.lsfs), len(r.fns))
+	}
+}
+
+// eotTail is the filter flush after an EoT marker: 8 symbols' worth of
+// samples, enough for the 41-tap filter's tail.
+const eotTail = 8 * 5
+
+// A transmission's baseband carries all 192 EoT symbols (spec §1.4.5), the
+// last one through the filter's tail, and nothing after that but silence.
+func TestBasebandModulatorEOTFlush(t *testing.T) {
+	bb, err := PacketBaseband(*testPacket(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := len(bb) - 4; i < len(bb); i++ {
+		if bb[i] != 0 {
+			t.Errorf("sample %d after the tail is %g, want 0", i, bb[i])
+		}
+	}
+	if bb[len(bb)-5] == 0 {
+		t.Errorf("last tap's sample is 0: the tail is cut short")
+	}
+
+	// Matched filter, then sample every symbol centre: TX and RX delay are
+	// 20 samples each.
+	var energy float64
+	for _, h := range rrcTaps5 {
+		energy += h * h
+	}
+	norm := math.Sqrt(5) * SymbolDeviationHz * energy
+	rx := func(n int) float64 {
+		var acc float64
+		for k, h := range rrcTaps5 {
+			if n-k >= 0 && n-k < len(bb) {
+				acc += bb[n-k] * h
+			}
+		}
+		return acc / norm
+	}
+	eotStart := (len(bb)-eotTail)/5 - m17.SymbolsPerFrame
+	eot := m17.AppendEOT(nil)
+	for i, want := range eot {
+		n := 5*(eotStart+i) + 40
+		if n >= len(bb) {
+			t.Fatalf("EoT symbol %d is at sample %d, past the end (%d samples)", i, n, len(bb))
+		}
+		if got := rx(n); math.Abs(got-float64(want)) > 0.2 {
+			t.Errorf("EoT symbol %d at sample %d: got %.3f, want %v", i, n, got, want)
+		}
+	}
+
+	// The flush empties the filter: the next transmission starts as the
+	// first did.
+	mod := NewBasebandModulator()
+	pre := m17.AppendPreamble(nil, m17.LSFPreamble)
+	first := mod.Modulate(pre)
+	mod.Modulate(eot)
+	if again := mod.Modulate(pre); !slices.Equal(first, again) {
+		t.Errorf("modulator not empty after the EoT")
+	}
+	// A batch without an EoT gets no tail.
+	if got := len(first); got != 5*len(pre) {
+		t.Errorf("preamble gave %d samples, want %d", got, 5*len(pre))
 	}
 }
 

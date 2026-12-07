@@ -199,9 +199,13 @@ func DecodeBaseband(samples []float64, sampleRate int, sink FrameSink) error {
 // symbol centre. Filter state carries over from one Modulate call to the
 // next, so a transmission can be fed a frame at a time.
 //
-// Output lags input by the filter's delay (4 symbols, 20 samples), and
-// nothing flushes the filter at the end: as on the air today, the last
-// samples of a transmission are those of its final Modulate call.
+// Output lags input by the filter's delay (4 symbols, 20 samples). A call
+// whose symbols end with the EoT marker (M17 spec §1.4.5) ends the
+// transmission: the modulator then flushes the filter, so the output also
+// carries the marker's last symbols through the filter's tail (8 more
+// symbols, 40 samples, the last 4 of them zero), and empties it for the next
+// transmission. Every transmitter ends with an EoT, so none has to remember
+// to flush.
 type BasebandModulator struct {
 	shaper *TXPulseShaper
 }
@@ -216,9 +220,13 @@ func (b *BasebandModulator) Reset() {
 	b.shaper.Reset()
 }
 
-// Modulate returns 5 samples per symbol, in Hz.
+// Modulate returns 5 samples per symbol, in Hz. If symbols end with the EoT
+// marker, the filter's tail follows them and the filter is emptied.
 func (b *BasebandModulator) Modulate(symbols []m17.Symbol) []float64 {
 	out := b.shaper.Process(symbols)
+	if endsWithEOT(symbols) {
+		out = append(out, b.shaper.Flush()...)
+	}
 	// rrcTaps5 has a gain of sqrt(5) for the receiver; pulse shaping by
 	// zero-stuffing loses it, so restore it to put the symbol centres back
 	// at ±1/±3 before scaling to Hz.
@@ -227,6 +235,21 @@ func (b *BasebandModulator) Modulate(symbols []m17.Symbol) []float64 {
 		out[i] *= SymbolDeviationHz
 	}
 	return out
+}
+
+// endsWithEOT reports whether symbols end with a whole EoT marker. Random
+// payload ending with the marker's 192 symbols is not a practical concern.
+func endsWithEOT(symbols []m17.Symbol) bool {
+	if len(symbols) < m17.SymbolsPerFrame {
+		return false
+	}
+	tail := symbols[len(symbols)-m17.SymbolsPerFrame:]
+	for i, s := range tail {
+		if s != m17.EOTSymbols[i%len(m17.EOTSymbols)] {
+			return false
+		}
+	}
+	return true
 }
 
 // PacketBaseband returns the baseband, in Hz at BasebandSampleRate, of a
@@ -250,20 +273,31 @@ func PacketBaseband(p m17.Packet) ([]float64, error) {
 // and LSF, as on a repeater handing over. Datagrams after a LastFrame start
 // a new transmission in the same output, with the modulator carried over.
 func StreamBaseband(frames []m17.StreamDatagram) ([]float64, error) {
-	var out []float64
-	mod := NewBasebandModulator()
+	bursts, err := streamBursts(frames)
+	if err != nil {
+		return nil, err
+	}
+	return modulateBursts(bursts), nil
+}
+
+// streamBursts returns the symbols StreamBaseband modulates, in the pieces
+// the modems write them.
+func streamBursts(frames []m17.StreamDatagram) ([][]m17.Symbol, error) {
+	var out [][]m17.Symbol
 	active := false
 	var id uint16
+	var lich lichCounter
 	for _, sd := range frames {
 		start := !active
 		handover := active && sd.StreamID != id
-		bursts, err := streamFrameBursts(sd, start, handover)
+		if start || handover {
+			lich = 0
+		}
+		bursts, err := streamFrameBursts(sd, start, handover, lich.next())
 		if err != nil {
 			return nil, err
 		}
-		for _, b := range bursts {
-			out = append(out, mod.Modulate(b)...)
-		}
+		out = append(out, bursts...)
 		active, id = !sd.LastFrame, sd.StreamID
 	}
 	return out, nil
@@ -291,6 +325,9 @@ func packetBursts(p m17.Packet) ([][]m17.Symbol, error) {
 	}
 	bursts = append(bursts, syms)
 
+	if _, err := m17.AppendPacketType(nil, p.Type); err != nil {
+		return nil, err
+	}
 	chunkCnt := 0
 	packetData := p.PayloadBytes()
 	for bytesLeft := len(packetData); bytesLeft > 0; bytesLeft -= 25 {
@@ -327,8 +364,8 @@ func packetBursts(p m17.Packet) ([][]m17.Symbol, error) {
 // the pieces the modems write them. start means no stream is on the air, so
 // the frame needs a preamble and LSF; handover means another stream is, so
 // it is ended with an EOT first. After the frame marked LastFrame comes an
-// EOT.
-func streamFrameBursts(sd m17.StreamDatagram, start, handover bool) ([][]m17.Symbol, error) {
+// EOT. lichCnt is the frame's LICH_CNT, from the stream's lichCounter.
+func streamFrameBursts(sd m17.StreamDatagram, start, handover bool, lichCnt int) ([][]m17.Symbol, error) {
 	if sd.LSF == nil {
 		return nil, errors.New("stream datagram has no LSF")
 	}
@@ -344,7 +381,7 @@ func streamFrameBursts(sd m17.StreamDatagram, start, handover bool) ([][]m17.Sym
 		}
 		bursts = append(bursts, syms)
 	}
-	syms, err := generateStreamSymbols(sd)
+	syms, err := generateStreamSymbols(sd, lichCnt)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate stream symbols: %w", err)
 	}

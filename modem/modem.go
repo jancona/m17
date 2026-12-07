@@ -182,9 +182,24 @@ func generateLSFSymbols(l *m17.LSF) ([]m17.Symbol, error) {
 	return syms, err
 }
 
-func generateStreamBits(sd m17.StreamDatagram) ([]m17.Bit, error) {
+// lichCounter is the LICH_CNT of a stream being transmitted. Spec 2.8.1:
+// "LICH_CNT starts at 0, increments to 5, then wraps back to 0". It counts
+// the stream's frames from its first, apart from FN: FN can start anywhere
+// (a stream joined late) and wraps at 0x7FFF, which is not a multiple of 6.
+type lichCounter int
+
+// next returns the LICH_CNT for the next frame and advances the counter.
+func (c *lichCounter) next() int {
+	n := int(*c)
+	*c = (*c + 1) % 6
+	return n
+}
+
+// generateStreamBits returns the bits of a stream frame whose LICH carries
+// chunk lichCnt of the LSF.
+func generateStreamBits(sd m17.StreamDatagram, lichCnt int) ([]m17.Bit, error) {
 	bits := unpackBits(m17.StreamSyncBytes)
-	lich := extractLICH(int((sd.FrameNumber&0x7fff)%6), sd.LSF)
+	lich := extractLICH(lichCnt, sd.LSF)
 	encodedLICH := m17.EncodeLICH(lich)
 	lichBits := unpackBits(encodedLICH)
 	b, err := m17.ConvolutionalEncodeStream(lichBits, sd)
@@ -198,9 +213,11 @@ func generateStreamBits(sd m17.StreamDatagram) ([]m17.Bit, error) {
 	return bits, nil
 }
 
-func generateStreamSymbols(sd m17.StreamDatagram) ([]m17.Symbol, error) {
+// generateStreamSymbols returns the symbols of a stream frame whose LICH
+// carries chunk lichCnt of the LSF.
+func generateStreamSymbols(sd m17.StreamDatagram, lichCnt int) ([]m17.Symbol, error) {
 	syms := m17.AppendSyncwordSymbols(nil, m17.StreamSync)
-	lich := extractLICH(int((sd.FrameNumber&0x7fff)%6), sd.LSF)
+	lich := extractLICH(lichCnt, sd.LSF)
 	encodedLICH := m17.EncodeLICH(lich)
 	lichBits := unpackBits(encodedLICH)
 	b, err := m17.ConvolutionalEncodeStream(lichBits, sd)
