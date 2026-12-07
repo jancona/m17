@@ -32,9 +32,16 @@ func main() {
 
 	var err error
 	*callsignArg = m17.NormalizeCallsignModule(*callsignArg)
-	_, err = m17.EncodeCallsign(*callsignArg)
+	err = m17.ValidateCallsign(*callsignArg)
 	if err != nil {
 		fmt.Printf("Bad callsign %s: %v", *callsignArg, err)
+		os.Exit(1)
+	}
+	// The reflector's name is the server here: like any name, it must look
+	// like a callsign or reflector name
+	err = inet.ValidateReflector(*serverArg, *moduleArg)
+	if err != nil {
+		fmt.Printf("Error creating client: bad name/module: %v", err)
 		os.Exit(1)
 	}
 
@@ -99,6 +106,10 @@ func handleConsoleInput(c *inet.Client) {
 			if command == "" {
 				// Add a trailing NUL
 				msg := append([]byte(message), 0)
+				if err := m17.ValidateCallsign(callsign); err != nil {
+					fmt.Printf("Error creating Packet: bad dst callsign: %v\n", err)
+					continue
+				}
 				// log.Printf("[DEBUG] sending dst: %s, src: %s, msg: %s", callsign, *callsignArg, msg)
 				p, err := m17.NewPacket(callsign, *callsignArg, m17.PacketTypeSMS, msg)
 				if err != nil {

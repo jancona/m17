@@ -112,6 +112,18 @@ type Client struct {
 	kind           reflectorKind
 }
 
+// ValidateReflector checks a reflector name and module that a person typed
+// or configured: the name, a space and the module, normalized by
+// [m17.NormalizeCallsignModule], must pass [m17.ValidateCallsign]. This is
+// the check NewClient made before EncodeCallsign took any M17 address.
+func ValidateReflector(name, module string) error {
+	return m17.ValidateCallsign(m17.NormalizeCallsignModule(name + " " + module))
+}
+
+// NewClient makes a client of the reflector called name at server:port,
+// linked to module as callsign. It encodes callsign, and name with module,
+// as M17 addresses without checking their shape: callers check what people
+// typed with m17.ValidateCallsign and ValidateReflector.
 func NewClient(name string, server string, port uint, module string, callsign string, events EventFunc, packetHandler func(m17.Packet) error, streamHandler func(m17.StreamDatagram) error) (*Client, error) {
 	cs, err := m17.EncodeCallsign(callsign)
 	if err != nil {

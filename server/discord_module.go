@@ -93,6 +93,10 @@ func (m *DiscordModule) recvMessage(nick string, text string) {
 	}
 	callsign := nick[loc[0]:loc[1]]
 	log.Printf("[DEBUG] loc: %v, callsign: %s", loc, callsign)
+	if err := m17.ValidateCallsign(callsign); err != nil {
+		log.Printf("[INFO] Error building packet: bad src callsign: %v", err)
+		return
+	}
 	msg := append([]byte(text), 0)
 	p, err := m17.NewPacket("@ALL", callsign, m17.PacketTypeSMS, msg)
 	if err != nil {

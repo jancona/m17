@@ -211,8 +211,15 @@ func (m *APRSModule) handleAPRSMessage(pkt *fap.Packet) {
 			log.Printf("[INFO] Unable to send ack: %v", err)
 		}
 	}
+	// The APRS source must look like a callsign. m17Callsign was received
+	// over M17, so it may be any M17 address.
+	src := strings.ReplaceAll(pkt.SrcCallsign, "-", " ")
+	if err := m17.ValidateCallsign(src); err != nil {
+		log.Printf("[INFO] Error building packet: bad src callsign: %v", err)
+		return
+	}
 	msgBytes := append([]byte(msg.Text), 0)
-	p, err := m17.NewPacket(m17Callsign, strings.ReplaceAll(pkt.SrcCallsign, "-", " "), m17.PacketTypeSMS, msgBytes)
+	p, err := m17.NewPacket(m17Callsign, src, m17.PacketTypeSMS, msgBytes)
 	if err != nil {
 		log.Printf("[INFO] Error building packet: %v", err)
 		return

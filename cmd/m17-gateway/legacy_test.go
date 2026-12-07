@@ -2,7 +2,6 @@ package main
 
 import (
 	"net"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -185,23 +184,9 @@ func waitStreams(t *testing.T, refl *fakeReflector, n int) []m17.EncodedCallsign
 	}
 }
 
-// encoded encodes cs. EncodeCallsign rejects ALL, which a radio may still
-// send, so that one is encoded here.
+// encoded encodes cs.
 func encoded(t *testing.T, cs string) m17.EncodedCallsign {
 	t.Helper()
-	if cs == "ALL" {
-		const chars = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-/."
-		var a uint64
-		for i := len(cs) - 1; i >= 0; i-- {
-			a = a*40 + uint64(strings.IndexByte(chars, cs[i]))
-		}
-		var e m17.EncodedCallsign
-		for i := 5; i >= 0; i-- {
-			e[i] = byte(a)
-			a >>= 8
-		}
-		return e
-	}
 	e, err := m17.EncodeCallsign(cs)
 	if err != nil {
 		t.Fatal(err)

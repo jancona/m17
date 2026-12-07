@@ -152,6 +152,12 @@ func (m *IRCModule) getIRCUser(callsign string) *ircUser {
 		}
 		srcCallsign := srcNick[loc[0]:loc[1]]
 		log.Printf("[DEBUG] loc: %v, callsign: %s", loc, srcCallsign)
+		// The nick is a person's choice: check it as a callsign. callsign,
+		// the M17 user's, was received, so it may be any M17 address.
+		if err := m17.ValidateCallsign(srcCallsign); err != nil {
+			log.Printf("[INFO] Error building packet: bad src callsign: %v", err)
+			return
+		}
 		msg := append([]byte(text), 0)
 		p, err := m17.NewPacket(callsign, srcCallsign, m17.PacketTypeSMS, msg)
 		if err != nil {

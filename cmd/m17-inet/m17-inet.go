@@ -57,9 +57,16 @@ func main() {
 	}
 
 	*callsignArg = m17.NormalizeCallsignModule(*callsignArg)
-	_, err = m17.EncodeCallsign(*callsignArg)
+	err = m17.ValidateCallsign(*callsignArg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: bad callsign %q: %v\n", *callsignArg, err)
+		os.Exit(1)
+	}
+	// The reflector's name is the host here: like any name, it must look
+	// like a callsign or reflector name
+	err = inet.ValidateReflector(server, *moduleArg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error creating client: bad name/module: %v\n", err)
 		os.Exit(1)
 	}
 
