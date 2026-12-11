@@ -162,6 +162,12 @@ type Number interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr | ~float32 | ~float64
 }
 
+// stageBuffer is how many samples can wait between one receive stage and the
+// next. With unbuffered channels every sample costs a switch between
+// goroutines, which took more CPU than the DSP. A stage never waits for the
+// buffer to fill, so this adds no delay while the receiver keeps up.
+const stageBuffer = 64
+
 // Generic transformation
 type Transform[I any, O any] struct {
 	sink      chan I
@@ -210,7 +216,7 @@ func NewDCFilter(sink chan float64, averageCnt int) (DCFilter, error) {
 	if averageCnt < 1 {
 		return ret, fmt.Errorf("averageCnt must be greater than zero")
 	}
-	ret.Transform = NewTransform(sink, ret.dcFilter, 0)
+	ret.Transform = NewTransform(sink, ret.dcFilter, stageBuffer)
 	return ret, nil
 }
 func (t *DCFilter) dcFilter(sample float64) []float64 {
@@ -230,7 +236,7 @@ func NewScaler[T Number](sink chan T, factor T) Scaler[T] {
 	ret := Scaler[T]{
 		factor: factor,
 	}
-	ret.Transform = NewTransform(sink, ret.scale, 0)
+	ret.Transform = NewTransform(sink, ret.scale, stageBuffer)
 	return ret
 }
 func (t *Scaler[T]) scale(sample T) []T {
@@ -244,7 +250,7 @@ type Converter[T Number, U Number] struct {
 
 func NewConverter[T Number, U Number](sink chan T) Converter[T, U] {
 	ret := Converter[T, U]{}
-	ret.Transform = NewTransform(sink, ret.convert, 0)
+	ret.Transform = NewTransform(sink, ret.convert, stageBuffer)
 	return ret
 }
 func (t *Converter[T, U]) convert(sample T) []U {
@@ -269,7 +275,7 @@ func NewSampleToSymbol(sink chan float64, rrcTaps []float64, scalingCoeff float6
 		ret.fltBuff.Value = float64(0)
 		ret.fltBuff = ret.fltBuff.Next()
 	}
-	ret.Transform = NewTransform(sink, ret.transform, 0)
+	ret.Transform = NewTransform(sink, ret.transform, stageBuffer)
 	return ret
 }
 
@@ -360,7 +366,7 @@ func NewDownsampler[T any](sink chan T, factor int, offset int) (Downsampler[T],
 	if offset < 0 || offset >= factor {
 		return ret, fmt.Errorf("offset must be between 0 and %d", factor)
 	}
-	ret.Transform = NewTransform(sink, ret.downsample, 0)
+	ret.Transform = NewTransform(sink, ret.downsample, stageBuffer)
 	return ret, nil
 }
 
@@ -391,7 +397,7 @@ func NewIIRFilter(sink chan float64, b, a []float64) (IIRFilter, error) {
 		x: make([]float64, len(b)),
 		y: make([]float64, len(a)),
 	}
-	ret.Transform = NewTransform(sink, ret.process, 0)
+	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
 	return ret, nil
 }
 func (t *IIRFilter) Source() chan float64 {

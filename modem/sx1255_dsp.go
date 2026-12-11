@@ -22,7 +22,7 @@ func NewComplexDCRemoval(sink chan complex128, alpha float64) ComplexDCRemoval {
 	ret := ComplexDCRemoval{
 		alpha: alpha,
 	}
-	ret.Transform = NewTransform(sink, ret.process, 0)
+	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
 	return ret
 }
 
@@ -48,7 +48,7 @@ func NewFMDemodulator(sink chan complex128) FMDemodulator {
 	ret := FMDemodulator{
 		prev: complex(1, 0), // initialize to avoid zero-divide on first sample
 	}
-	ret.Transform = NewTransform(sink, ret.process, 0)
+	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
 	return ret
 }
 
@@ -114,7 +114,7 @@ const (
 // AFC off.
 func NewFMDemodAFC(sink chan complex128, avgCnt int, fastN, slowN float64) *FMDemodAFC {
 	f := &FMDemodAFC{prev: complex(1, 0), avgCnt: avgCnt, fastN: fastN, slowN: slowN}
-	f.Transform = NewTransform(sink, f.process, 0)
+	f.Transform = NewTransform(sink, f.process, stageBuffer)
 	return f
 }
 
@@ -194,7 +194,7 @@ func NewPolyphaseDecimator(sink chan complex128, taps []float64, decimFactor int
 		// sample contributes to the output through the correct phase subfilter.
 		buffer: make([]complex128, len(padded)),
 	}
-	ret.Transform = NewTransform(sink, ret.process, 0)
+	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
 	return ret
 }
 
@@ -288,7 +288,7 @@ func NewRationalResampler(sink chan float64, interpFactor, decimFactor int) Rati
 		phases:       phases,
 		buffer:       make([]float64, tapsPerPhase),
 	}
-	ret.Transform = NewTransform(sink, ret.process, 0)
+	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
 	return ret
 }
 
@@ -377,7 +377,7 @@ func NewMaxAbsDecimator(sink chan float32, factor int) MaxAbsDecimator {
 		factor: factor,
 		buf:    make([]float32, factor),
 	}
-	ret.Transform = NewTransform(sink, ret.process, 0)
+	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
 	return ret
 }
 
