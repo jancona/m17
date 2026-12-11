@@ -22,102 +22,69 @@ type Modem interface {
 	Ident() string
 }
 
-// processSymbolStream reads RRC-filtered symbols from rxSymbols, detects sync bursts,
-// extracts payloads, and delivers soft bits to frameSink. Used by both CC1200 and SX1255 modems.
-// sps is the number of samples per symbol (5 for CC1200, 1 for SX1255 after max-abs decimation).
-// It returns when rxSymbols is closed and everything received has been searched.
-func processSymbolStream(rxSymbols <-chan float32, frameSink func(typ uint16, softBits []m17.SoftBit), sps int) {
-	var symbols []m17.Symbol
+// symbolSearch searches RRC-filtered symbols for sync bursts, extracts the
+// payloads, and delivers their soft bits to frameSink. Used by both CC1200 and
+// SX1255 modems.
+type symbolSearch struct {
+	frameSink FrameSink
+	sps       int          // samples per symbol
+	window    int          // samples needed to search at one position
+	symbols   []m17.Symbol // samples not yet searched
+}
 
-	// m17.Symbol buffer size: 8 preamble symbols, 8 for the syncword, and m17.SymbolsPerFrame for the payload,
-	// times two for lookahead, floor(sps/2) extra for timing error correction, plus padding.
-	bufSize := 8*sps + 2*(8*sps+m17.SymbolsPerFrame*sps) + sps/2 + 256
+func newSymbolSearch(frameSink FrameSink, sps int) *symbolSearch {
+	return &symbolSearch{
+		frameSink: frameSink,
+		sps:       sps,
+		// 8 preamble symbols, 8 for the syncword, and m17.SymbolsPerFrame for the payload,
+		// times two for lookahead, floor(sps/2) extra for timing error correction, plus padding.
+		window: 8*sps + 2*(8*sps+m17.SymbolsPerFrame*sps) + sps/2 + 256,
+	}
+}
 
-	// Diagnostic: track minimum sync distance seen per interval
-	// var minDist float32 = 999
-	// var minDistType uint16
-	// diagTicker := time.NewTicker(5 * time.Second)
-	// defer diagTicker.Stop()
+// Process searches as far as symbols allow, keeping the rest for the next call.
+func (s *symbolSearch) Process(symbols []float32) {
+	for _, v := range symbols {
+		s.symbols = append(s.symbols, m17.Symbol(v))
+	}
+	rest := s.symbols
+	for len(rest) >= s.window {
+		rest = s.step(rest)
+	}
+	// Move what's left to the front, so the buffer doesn't creep along.
+	s.symbols = s.symbols[:copy(s.symbols, rest)]
+}
 
-	// A modem's rxSymbols never closes. A finite input (BasebandReceiver)
-	// does: from then on the buffer is topped up with silence, so the
-	// lookahead the sync search needs is there for the last real symbols,
-	// and the loop ends once they have all been consumed.
-	closed := false
-	realLeft := 0 // real symbols still in the buffer, once closed
+// Flush searches the symbols that are left at the end of the input, with
+// silence after them for the lookahead the search needs.
+func (s *symbolSearch) Flush() {
+	rest := append(s.symbols, make([]m17.Symbol, s.window)...)
+	for len(rest) > s.window {
+		rest = s.step(rest)
+	}
+	s.symbols = s.symbols[:0]
+}
 
-	for {
-		// Refill symbol buffer
-		for len(symbols) < bufSize {
-			if !closed {
-				s, ok := <-rxSymbols
-				if ok {
-					symbols = append(symbols, m17.Symbol(s))
-					continue
-				}
-				closed = true
-				realLeft = len(symbols)
-			}
-			symbols = append(symbols, 0)
-		}
-		if closed && realLeft <= 0 {
-			return
-		}
-		// Every case below consumes from the front of the buffer.
-		before := len(symbols)
-
-		// Looking for a sync burst: Euclidean distance to each pattern,
-		// with the carrier offset fitted out (dc, in symbol units)
-		dist, typ, dc := syncDistance(symbols, 0, sps)
-
-		// // Track minimum distance for diagnostics
-		// if dist < minDist {
-		// 	minDist = dist
-		// 	minDistType = typ
-		// }
-		// select {
-		// case <-diagTicker.C:
-		// 	typName := "?"
-		// 	switch minDistType {
-		// 	case m17.LSFSync:
-		// 		typName = "LSF"
-		// 	case m17.StreamSync:
-		// 		typName = "Stream"
-		// 	case m17.PacketSync:
-		// 		typName = "Packet"
-		// 	case m17.EOTMarker:
-		// 		typName = "EOT"
-		// 	}
-		// 	log.Printf("[DEBUG] sync: minDist=%.2f type=%s (thresholds: see syncThreshold)", minDist, typName)
-		// 	minDist = 999
-		// default:
-		// }
-
-		switch {
-		case typ == m17.LSFSync && dist < syncThreshold(typ):
-			var pld []m17.SoftBit
-			symbols, pld, _ = extractPayload(dist, dc, typ, symbols, sps)
-			frameSink(typ, pld)
-
-		case typ == m17.PacketSync && dist < syncThreshold(typ):
-			var pld []m17.SoftBit
-			symbols, pld, _ = extractPayload(dist, dc, typ, symbols, sps)
-			frameSink(typ, pld)
-
-		case typ == m17.StreamSync && dist < syncThreshold(typ):
-			var pld []m17.SoftBit
-			symbols, pld, _ = extractPayload(dist, dc, typ, symbols, sps)
-			frameSink(typ, pld)
-
-		case typ == m17.EOTMarker && dist < syncThreshold(typ):
-			symbols = symbols[16*sps:]
-			frameSink(typ, nil)
-
-		default:
-			// No sync found, advance one symbol
-			symbols = symbols[1:]
-		}
-		realLeft -= before - len(symbols)
+// step looks for a sync burst at the front of symbols, which must hold at
+// least s.window, and returns what is left to search.
+func (s *symbolSearch) step(symbols []m17.Symbol) []m17.Symbol {
+	// Euclidean distance to each pattern, with the carrier offset fitted out
+	// (dc, in symbol units)
+	dist, typ, dc := syncDistance(symbols, 0, s.sps)
+	if dist >= syncThreshold(typ) {
+		// No sync found, advance one sample
+		return symbols[1:]
+	}
+	switch typ {
+	case m17.LSFSync, m17.PacketSync, m17.StreamSync:
+		rest, pld, _ := extractPayload(dist, dc, typ, symbols, s.sps)
+		s.frameSink(typ, pld)
+		return rest
+	case m17.EOTMarker:
+		s.frameSink(typ, nil)
+		return symbols[16*s.sps:]
+	default:
+		return symbols[1:]
 	}
 }
 

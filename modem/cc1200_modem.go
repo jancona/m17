@@ -176,7 +176,7 @@ type gpioLine interface {
 
 type CC1200 struct {
 	modem     io.ReadWriteCloser
-	rxSymbols chan float32
+	rxSamples *rxQueue[byte] // from the modem, one int8 each
 	txMod     *BasebandModulator
 	frameSink func(typ uint16, softBits []m17.SoftBit)
 
@@ -235,7 +235,7 @@ func NewCC1200(
 	port, baudRate, nRSTPin, boot0Pin, zmqPort := st.port, st.speed, st.nRSTPin, st.boot0Pin, st.zmqPort
 
 	ret := &CC1200{
-		rxSymbols:  make(chan float32, 1),
+		rxSamples:  newRXQueue[byte]("CC1200", samplesPerSecond, time.Second),
 		txMod:      NewBasebandModulator(),
 		cmdSource:  make(chan commandV2, 1),
 		lastTXData: time.Now(),
@@ -261,11 +261,6 @@ func NewCC1200(
 	if err != nil {
 		return nil, fmt.Errorf("modem open: %w", err)
 	}
-	rxSource := make(chan int8, samplesPerSecond)
-	ret.rxSymbols, err = ret.rxPipeline(rxSource)
-	if err != nil {
-		return nil, fmt.Errorf("rx pipeline setup: %w", err)
-	}
 	var zmqSource chan byte
 	if zmqPort > 0 {
 		zmqSource = make(chan byte, samplesPerSecond)
@@ -287,7 +282,7 @@ func NewCC1200(
 		}()
 	}
 
-	go ret.processReceivedData(rxSource, zmqSource)
+	go ret.processReceivedData(zmqSource)
 	log.Printf("[DEBUG] ping()")
 	_, err = ret.commandWithResponse(newCommandV2(cc1200CmdPing, []byte{}))
 	if err != nil {
@@ -333,10 +328,11 @@ func NewCC1200(
 
 func (m *CC1200) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 	m.frameSink = sink
-	go m.processSymbols()
+	rx, search := newCC1200RX(), newSymbolSearch(sink, basebandSPS)
+	go m.rxSamples.run(func(samples []byte) { search.Process(rx.Process(samples)) })
 }
 
-func (m *CC1200) processReceivedData(rxSource chan int8, zmqSource chan byte) {
+func (m *CC1200) processReceivedData(zmqSource chan byte) {
 	var buf []byte
 	var prevCmd commandV2
 	var badBuf []byte
@@ -386,15 +382,9 @@ func (m *CC1200) processReceivedData(rxSource chan int8, zmqSource chan byte) {
 		badCnt = 0
 		prevCmd = cmd
 		if cmd.cmd == cc1200CmdRXData {
-			for _, b := range cmd.data {
-				select {
-				case rxSource <- int8(b):
-					// sent
-				default:
-					// pipeline is full, so drop it
-					log.Printf("[DEBUG] processReceivedData dropped rx: %02x", b)
-				}
-				if zmqSource != nil {
+			m.rxSamples.offer(cmd.data)
+			if zmqSource != nil {
+				for _, b := range cmd.data {
 					select {
 					case zmqSource <- b:
 						// sent
@@ -415,10 +405,6 @@ func (m *CC1200) processReceivedData(rxSource chan int8, zmqSource chan byte) {
 	}
 }
 
-func (m *CC1200) processSymbols() {
-	processSymbolStream(m.rxSymbols, m.frameSink, basebandSPS)
-}
-
 // cc1200RXHzPerUnit converts the CC1200's IIR-filtered discriminator output
 // to the Hz of deviation the shared baseband receiver takes. It is the ratio
 // of the two receivers' matched-filter scalings, so the CC1200 decodes
@@ -430,25 +416,37 @@ const cc1200RXHzPerUnit = RXSymbolScalingCoeff / rxScalingCoeffHz
 // units: TXSymbolScalingCoeff × sqrt(5) per symbol unit, as before.
 const cc1200TXUnitsPerHz = TXSymbolScalingCoeff / SymbolDeviationHz
 
-func (m *CC1200) rxPipeline(sampleSource chan int8) (chan float32, error) {
-	// modem samples --> to float64 --> IIR filter --> Hz --> shared baseband
-	// receiver (RRC filter & scale)
-	var err error
+// cc1200RX is the CC1200's receive chain:
+//
+//	modem samples → float64 → IIR filter → Hz → shared baseband receiver
+type cc1200RX struct {
+	samples  []float64
+	iir      *IIRFilter
+	hz       *Scaler[float64]
+	baseband *basebandRX
+}
 
-	conv := NewConverter[int8, float64](sampleSource)
-
-	// dcf, err := NewDCFilter(sampleSource, 200) //len(rrcTaps5))
-	// if err != nil {
-	// 	return nil, fmt.Errorf("dc filter: %w", err)
-	// }
-
-	iir, err := NewIIRFilter(conv.Source(), iirBParam, iirAParam)
+func newCC1200RX() *cc1200RX {
+	baseband, err := newBasebandRX(BasebandSampleRate)
 	if err != nil {
-		return nil, fmt.Errorf("iir filter: %w", err)
+		// BasebandSampleRate is a supported rate.
+		panic(err)
 	}
-	hz := NewScaler(iir.Source(), cc1200RXHzPerUnit)
+	return &cc1200RX{
+		iir:      NewIIRFilter(iirBParam, iirAParam),
+		hz:       NewScaler(cc1200RXHzPerUnit),
+		baseband: baseband,
+	}
+}
 
-	return basebandRXSymbols(hz.Source(), BasebandSampleRate)
+// Process returns the symbols for a block of samples as the modem sends them,
+// one int8 to a byte. They are overwritten by the next call.
+func (rx *cc1200RX) Process(samples []byte) []float32 {
+	rx.samples = rx.samples[:0]
+	for _, b := range samples {
+		rx.samples = append(rx.samples, float64(int8(b)))
+	}
+	return rx.baseband.Process(rx.hz.Process(rx.iir.Process(rx.samples)))
 }
 
 func (m *CC1200) setNRSTGPIO(set bool) error {

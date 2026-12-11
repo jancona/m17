@@ -250,22 +250,12 @@ func TestBasebandReceiverScale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := make(chan float64)
-	out, err := basebandRXSymbols(in, BasebandSampleRate)
+	rx, err := newBasebandRX(BasebandSampleRate)
 	if err != nil {
 		t.Fatal(err)
 	}
-	go func() {
-		for _, v := range bb {
-			in <- v
-		}
-		for range 200 {
-			in <- 0
-		}
-		close(in)
-	}()
 	var got []float64
-	for v := range out {
+	for _, v := range rx.Process(append(bb[:len(bb):len(bb)], make([]float64, 200)...)) {
 		got = append(got, float64(v))
 	}
 	// TX filter delay + RX filter delay: 40 samples. Average over the LSF

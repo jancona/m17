@@ -4,6 +4,7 @@ import (
 	"math"
 	"math/cmplx"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/jancona/m17"
@@ -15,21 +16,15 @@ import (
 // -500 Hz. Within 20-40 ms of its arrival the AFC output must be near zero.
 func TestFMDemodAFCRestartsOnCarrier(t *testing.T) {
 	const fs = 25000.0
-	sink := make(chan complex128, 100)
-	f := NewFMDemodAFC(sink, 4000, 25, 2500)
-	go func() {
-		defer close(sink)
-		for i := range int(fs) { // 1 s idle
-			sink <- 0.01 * cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs)
-		}
-		for i := range int(fs / 5) { // 200 ms carrier
-			sink <- cmplx.Rect(1, -2*math.Pi*500*float64(i)/fs)
-		}
-	}()
-	var out []float64
-	for v := range f.Source() {
-		out = append(out, v)
+	f := NewFMDemodAFC(4000, 25, 2500)
+	var in []complex128
+	for i := range int(fs) { // 1 s idle
+		in = append(in, 0.01*cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs))
 	}
+	for i := range int(fs / 5) { // 200 ms carrier
+		in = append(in, cmplx.Rect(1, -2*math.Pi*500*float64(i)/fs))
+	}
+	out := f.Process(in)
 	var m float64
 	a, b := int(fs)+int(fs*0.020), int(fs)+int(fs*0.040)
 	for _, v := range out[a:b] {
@@ -46,22 +41,16 @@ func TestFMDemodAFCRestartsOnCarrier(t *testing.T) {
 // after it has settled, the output must stay centred to the end.
 func TestFMDemodAFCSteadyCarrier(t *testing.T) {
 	const fs = 25000.0
-	sink := make(chan complex128, 100)
-	f := NewFMDemodAFC(sink, 4000, 25, 2500)
-	go func() {
-		defer close(sink)
-		for i := range int(fs / 2) {
-			sink <- 0.01 * cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs)
-		}
-		for i := range int(fs * 3) { // 3 s, level wandering +-3 dB at 2 Hz
-			amp := math.Pow(10, 3*math.Sin(2*math.Pi*2*float64(i)/fs)/20)
-			sink <- complex(amp, 0) * cmplx.Rect(1, 2*math.Pi*400*float64(i)/fs)
-		}
-	}()
-	var out []float64
-	for v := range f.Source() {
-		out = append(out, v)
+	f := NewFMDemodAFC(4000, 25, 2500)
+	var in []complex128
+	for i := range int(fs / 2) {
+		in = append(in, 0.01*cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs))
 	}
+	for i := range int(fs * 3) { // 3 s, level wandering +-3 dB at 2 Hz
+		amp := math.Pow(10, 3*math.Sin(2*math.Pi*2*float64(i)/fs)/20)
+		in = append(in, complex(amp, 0)*cmplx.Rect(1, 2*math.Pi*400*float64(i)/fs))
+	}
+	out := f.Process(in)
 	for _, sec := range []float64{1, 2, 3} {
 		a := int(fs/2 + fs*(sec-0.2))
 		var m float64
@@ -79,26 +68,20 @@ func TestFMDemodAFCSteadyCarrier(t *testing.T) {
 // stays centred.
 func TestFMDemodAFCPicketFencing(t *testing.T) {
 	const fs = 25000.0
-	sink := make(chan complex128, 100)
-	f := NewFMDemodAFC(sink, 4000, 25, 2500)
-	go func() {
-		defer close(sink)
-		for i := range int(fs / 2) {
-			sink <- 0.01 * cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs)
-		}
-		for i := range int(fs * 2) {
-			ph := cmplx.Rect(1, 2*math.Pi*400*float64(i)/fs)
-			if i%int(fs*0.080) < int(fs*0.015) {
-				sink <- 0.01 * ph // dropout into the noise
-			} else {
-				sink <- ph
-			}
-		}
-	}()
-	var out []float64
-	for v := range f.Source() {
-		out = append(out, v)
+	f := NewFMDemodAFC(4000, 25, 2500)
+	var in []complex128
+	for i := range int(fs / 2) {
+		in = append(in, 0.01*cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs))
 	}
+	for i := range int(fs * 2) {
+		ph := cmplx.Rect(1, 2*math.Pi*400*float64(i)/fs)
+		if i%int(fs*0.080) < int(fs*0.015) {
+			in = append(in, 0.01*ph) // dropout into the noise
+		} else {
+			in = append(in, ph)
+		}
+	}
+	out := f.Process(in)
 	for _, sec := range []float64{0.5, 1, 1.5, 2} {
 		a := int(fs/2 + fs*(sec-0.16))
 		var m float64
@@ -115,25 +98,19 @@ func TestFMDemodAFCPicketFencing(t *testing.T) {
 // next transmission from restarting the estimate.
 func TestFMDemodAFCNoiseSpike(t *testing.T) {
 	const fs = 25000.0
-	sink := make(chan complex128, 100)
-	f := NewFMDemodAFC(sink, 4000, 25, 2500)
-	go func() {
-		defer close(sink)
-		for i := range int(fs) { // 1 s idle, with a 2 ms spike at 0.5 s
-			a := 0.01
-			if i >= int(fs/2) && i < int(fs/2)+50 {
-				a = 0.5
-			}
-			sink <- complex(a, 0) * cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs)
+	f := NewFMDemodAFC(4000, 25, 2500)
+	var in []complex128
+	for i := range int(fs) { // 1 s idle, with a 2 ms spike at 0.5 s
+		a := 0.01
+		if i >= int(fs/2) && i < int(fs/2)+50 {
+			a = 0.5
 		}
-		for i := range int(fs / 5) {
-			sink <- cmplx.Rect(1, -2*math.Pi*500*float64(i)/fs)
-		}
-	}()
-	var out []float64
-	for v := range f.Source() {
-		out = append(out, v)
+		in = append(in, complex(a, 0)*cmplx.Rect(1, 2*math.Pi*1000*float64(i)/fs))
 	}
+	for i := range int(fs / 5) {
+		in = append(in, cmplx.Rect(1, -2*math.Pi*500*float64(i)/fs))
+	}
+	out := f.Process(in)
 	var m float64
 	a, b := int(fs)+int(fs*0.020), int(fs)+int(fs*0.040)
 	for _, v := range out[a:b] {
@@ -149,7 +126,7 @@ func TestFMDemodAFCNoiseSpike(t *testing.T) {
 // decodes through the SX1255 receive chain with a clean LSF.
 func TestSX1255ShortPreambleOffset(t *testing.T) {
 	for _, off := range []float64{0, 300, -300, 700, -700} {
-		lsf, pk := decodeIQ(synthPacket(t, off, "the quick brown fox jumps over the lazy dog"), sx1255RXPipeline)
+		lsf, pk := decodeIQ(synthPacket(t, off, "the quick brown fox jumps over the lazy dog"), newSX1255RX())
 		if len(lsf) != 1 || len(pk) != 1 {
 			t.Errorf("offset %+.0f Hz: decoded %d LSF and %d packets, want 1 and 1", off, len(lsf), len(pk))
 			continue
@@ -212,26 +189,15 @@ func synthPacket(t *testing.T, offHz float64, text string) []complex128 {
 	return out
 }
 
-func decodeIQ(iqs []complex128, pipe func(chan complex128) chan float32) (lsf, pk []float64) {
+func decodeIQ(iqs []complex128, rx *sx1255RX) (lsf, pk []float64) {
 	dec := m17.NewDecoder(
 		func(l m17.LSF, b float64) error { lsf = append(lsf, b); return nil },
 		func(m17.LSF, []byte, uint16, uint16, float64) error { return nil },
 		func(m17.LSF, float64) error { return nil },
 		func(m17.LSF, uint16, uint16, float64) error { return nil },
 		func(l m17.LSF, p []byte, b float64) error { pk = append(pk, b); return nil })
-	iq := make(chan complex128, sampleRateSX1255/2)
-	symbols := pipe(iq)
-	go func() {
-		defer close(iq)
-		for _, x := range iqs {
-			iq <- x
-		}
-	}()
 	const sps = 5
-	var syms []m17.Symbol
-	for s := range symbols {
-		syms = append(syms, m17.Symbol(s))
-	}
+	syms := receiveSX1255(rx, iqs)
 	need := 2*(m17.SymbolsPerFrame*sps) + 16*sps
 	for off := 0; off+need < len(syms); {
 		dist, typ, dc := syncDistance(syms, off, sps)
@@ -245,4 +211,16 @@ func decodeIQ(iqs []complex128, pipe func(chan complex128) chan float32) (lsf, p
 		off += len(syms[off:]) - len(rest)
 	}
 	return
+}
+
+// receiveSX1255 returns the symbols rx makes of iq, fed to it in blocks of the
+// size captureLoop reads.
+func receiveSX1255(rx *sx1255RX, iq []complex128) []m17.Symbol {
+	var syms []m17.Symbol
+	for block := range slices.Chunk(iq, captureReadFramesSX1255) {
+		for _, s := range rx.Process(block) {
+			syms = append(syms, m17.Symbol(s))
+		}
+	}
+	return syms
 }

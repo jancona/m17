@@ -38,30 +38,41 @@ func processCPU(b *testing.B) time.Duration {
 }
 
 // benchmarkRX runs one second of blocks through a receiver per iteration.
-// start starts the receiver and returns a function that feeds it a block, and
-// one that ends the input and waits for the receiver to finish.
-func benchmarkRX[T any](b *testing.B, blocks []T, start func(b *testing.B) (feed func(T), finish func())) {
+// newRX returns a receive chain's Process. The samples go through an rxQueue of
+// the given length as they do in the modem, except that a full queue blocks
+// rather than dropping them.
+func benchmarkRX(b *testing.B, blocks [][]byte, queue time.Duration, newRX func() func([]byte) []float32) {
 	for _, mode := range []struct {
 		name  string
 		paced bool
 	}{{"FlatOut", false}, {"RealTime", true}} {
 		b.Run(mode.name, func(b *testing.B) {
-			feed, finish := start(b)
+			q := newRXQueue[byte]("benchmark", len(blocks)*len(blocks[0]), queue)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				process := newRX()
+				search := newSymbolSearch(func(uint16, []m17.SoftBit) {}, basebandSPS)
+				q.run(func(block []byte) { search.Process(process(block)) })
+				search.Flush()
+			}()
 			interval := time.Second / time.Duration(len(blocks))
 			cpu := processCPU(b)
 			next := time.Now()
 			seconds := 0
+			b.ReportAllocs()
 			for b.Loop() {
 				for _, block := range blocks {
 					if mode.paced {
 						next = next.Add(interval)
 						time.Sleep(time.Until(next))
 					}
-					feed(block)
+					q.put(block)
 				}
 				seconds++
 			}
-			finish()
+			q.close()
+			<-done
 			cpu = processCPU(b) - cpu
 			b.ReportMetric(100*cpu.Seconds()/float64(seconds), "%core")
 		})
@@ -69,29 +80,17 @@ func benchmarkRX[T any](b *testing.B, blocks []T, start func(b *testing.B) (feed
 }
 
 // BenchmarkRXSX1255 covers the SX1255 receiver from the bytes read from ALSA
-// on: 20 ms blocks of S32_LE stereo, converted and queued as captureLoop does,
-// except that a full queue blocks rather than dropping samples.
+// on: 20 ms blocks of S32_LE stereo.
 func BenchmarkRXSX1255(b *testing.B) {
-	const bytesPerFrame = 8
 	r := rand.New(rand.NewSource(1))
 	blocks := make([][]byte, sampleRateSX1255/captureReadFramesSX1255)
 	for i := range blocks {
-		blocks[i] = make([]byte, captureReadFramesSX1255*bytesPerFrame)
+		blocks[i] = make([]byte, captureReadFramesSX1255*bytesPerIQSX1255)
 		for off := 0; off < len(blocks[i]); off += 4 {
 			binary.LittleEndian.PutUint32(blocks[i][off:], uint32(int32(r.NormFloat64()*0.003*(1<<31))))
 		}
 	}
-	benchmarkRX(b, blocks, func(b *testing.B) (func([]byte), func()) {
-		iq := make(chan complex128, sampleRateSX1255/2)
-		finish := drainRX(iq, sx1255RXPipeline(iq))
-		return func(block []byte) {
-			for off := 0; off < len(block); off += bytesPerFrame {
-				i := int32(binary.LittleEndian.Uint32(block[off : off+4]))
-				q := int32(binary.LittleEndian.Uint32(block[off+4 : off+8]))
-				iq <- complex(float64(i)/2147483648.0, float64(q)/2147483648.0)
-			}
-		}, finish
-	})
+	benchmarkRX(b, blocks, 500*time.Millisecond, func() func([]byte) []float32 { return newSX1255RX().ProcessRaw })
 }
 
 // BenchmarkRXCC1200 covers the CC1200 receiver from the samples in the
@@ -106,33 +105,7 @@ func BenchmarkRXCC1200(b *testing.B) {
 			blocks[i][j] = byte(int8(max(-128, min(127, r.NormFloat64()*40))))
 		}
 	}
-	benchmarkRX(b, blocks, func(b *testing.B) (func([]byte), func()) {
-		samples := make(chan int8, samplesPerSecond)
-		symbols, err := new(CC1200).rxPipeline(samples)
-		if err != nil {
-			b.Fatal(err)
-		}
-		finish := drainRX(samples, symbols)
-		return func(block []byte) {
-			for _, s := range block {
-				samples <- int8(s)
-			}
-		}, finish
-	})
-}
-
-// drainRX runs the sync search over a receive chain's output, and returns a
-// function that closes the chain's input and waits for the search to finish.
-func drainRX[T any](in chan T, symbols <-chan float32) (finish func()) {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		processSymbolStream(symbols, func(uint16, []m17.SoftBit) {}, basebandSPS)
-	}()
-	return func() {
-		close(in)
-		<-done
-	}
+	benchmarkRX(b, blocks, time.Second, func() func([]byte) []float32 { return newCC1200RX().Process })
 }
 
 // BenchmarkSyncDistance is the sync search's inner step, run once per sample

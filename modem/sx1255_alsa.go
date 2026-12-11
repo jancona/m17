@@ -18,6 +18,9 @@ const (
 	// channelsSX1255 is stereo (I=left, Q=right)
 	channelsSX1255 = 2
 
+	// bytesPerIQSX1255 is the size of one IQ sample: 2 channels of S32_LE.
+	bytesPerIQSX1255 = channelsSX1255 * 4
+
 	// captureBufferSizeSX1255 is the ALSA buffer size in frames.
 	// Power of two for BCM2835 compatibility.
 	captureBufferSizeSX1255 = 16384
@@ -60,7 +63,7 @@ const (
 
 	// basebandDCAvgCntSX1255 is the averaging window of the software AFC, in
 	// samples at the post-decimation rate (25 kSa/s). 4000 samples = 160 ms,
-	// about four M17 frames. See sx1255RXPipelineTuned for why this exists.
+	// about four M17 frames. See newSX1255RXTuned for why this exists.
 	//
 	// Swept against the issue #6 capture (TestSX1255CaptureSweep): accepted
 	// syncs rise from 13 with no correction to ~104 at 10 ms and ~124 at 1.6 s,
@@ -184,14 +187,12 @@ func sx1255OpenCapture(deviceHint string) (*alsa.Device, error) {
 	return captureDevice, nil
 }
 
-// captureLoop reads IQ samples from ALSA and sends them as complex128 to the channel.
-// Stereo S32_LE: left=I, right=Q. The SX1255 data is MSB-aligned within 32-bit frames.
-func (m *SX1255) captureLoop(dev *alsa.Device, iqSamples chan<- complex128) {
+// captureLoop reads IQ samples from ALSA and queues them, as they are, for the
+// receive chain.
+func (m *SX1255) captureLoop(dev *alsa.Device) {
 	// Pin this goroutine to an OS thread for real-time audio performance
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-
-	bytesPerFrame := 8 // 2 channels × 4 bytes per sample (S32_LE)
 
 	// Optional raw IQ capture, for off-line analysis with the tools in
 	// sx1255_capture_test.go. ALSA hw devices are exclusive, so arecord cannot
@@ -203,7 +204,7 @@ func (m *SX1255) captureLoop(dev *alsa.Device, iqSamples chan<- complex128) {
 	// Bounded by duration: at 125 kSa/s stereo S32_LE this writes 1 MB/s, which
 	// would fill a Pi's card in short order if left running.
 	var rawIQ *os.File
-	rawIQLeft := m.rawIQSeconds * sampleRateSX1255 * bytesPerFrame
+	rawIQLeft := m.rawIQSeconds * sampleRateSX1255 * bytesPerIQSX1255
 	if m.rawIQPath != "" {
 		f, err := os.Create(m.rawIQPath)
 		if err != nil {
@@ -226,7 +227,7 @@ func (m *SX1255) captureLoop(dev *alsa.Device, iqSamples chan<- complex128) {
 	// audio we expect and multiply the syscall rate to match. Since the SX1255
 	// is the I2S master the true rate is sampleRateSX1255 either way, so size
 	// reads from that and ignore the driver's belief.
-	readBuf := make([]byte, captureReadFramesSX1255*bytesPerFrame)
+	readBuf := make([]byte, captureReadFramesSX1255*bytesPerIQSX1255)
 
 	consecutiveErrors := 0
 	backoff := captureBackoffMinSX1255
@@ -288,29 +289,14 @@ func (m *SX1255) captureLoop(dev *alsa.Device, iqSamples chan<- complex128) {
 			continue
 		}
 
-		// Parse stereo int32 pairs into complex128
-		numFrames := len(readBuf) / bytesPerFrame
-
-		for i := range numFrames {
-			offset := i * bytesPerFrame
-			iSample := int32(binary.LittleEndian.Uint32(readBuf[offset : offset+4]))
-			qSample := int32(binary.LittleEndian.Uint32(readBuf[offset+4 : offset+8]))
-
-			// Normalize int32 to float64 [-1.0, 1.0]
-			iFloat := float64(iSample) / 2147483648.0
-			qFloat := float64(qSample) / 2147483648.0
-
-			select {
-			case iqSamples <- complex(iFloat, qFloat):
-			default:
-				// Channel full — drop sample to prevent blocking the audio thread
-			}
-		}
+		// This drops the samples if the receive chain has fallen too far
+		// behind, rather than block the audio thread.
+		m.rxSamples.offer(readBuf)
 	}
 }
 
-// openALSACapture opens the ALSA capture device, starts the capture goroutine,
-// and builds the RX DSP pipeline it feeds.
+// openALSACapture opens the ALSA capture device and starts the capture
+// goroutine.
 func (m *SX1255) openALSACapture() error {
 	dev, err := sx1255OpenCapture(m.alsaCapture)
 	if err != nil {
@@ -319,9 +305,7 @@ func (m *SX1255) openALSACapture() error {
 	m.setCaptureDevice(dev)
 	m.captureCard = cardFromPath(dev.Path)
 
-	iqSamples := make(chan complex128, sampleRateSX1255/2) // ~500ms buffer
-	go m.captureLoop(dev, iqSamples)
-	m.rxSymbols = sx1255RXPipeline(iqSamples)
+	go m.captureLoop(dev)
 
 	return nil
 }
@@ -491,7 +475,7 @@ func (m *SX1255) sx1255WriteIQ(iq []complex128) error {
 	return nil
 }
 
-// sx1255RXPipeline assembles the SX1255 RX DSP chain:
+// sx1255RX is the SX1255's receive chain:
 //
 //	125 kSa/s complex IQ
 //	→ DC removal
@@ -499,20 +483,28 @@ func (m *SX1255) sx1255WriteIQ(iq []complex128) error {
 //	→ FM demodulator with AFC (complex IQ → real instantaneous frequency)
 //	→ scale radians per sample to Hz
 //	→ Rational resampler (25k → 24k, ratio 24/25)  } the shared baseband
-//	→ RRC matched filter (5 sps at 24 kSa/s → symbols) } receiver, basebandRXSymbols
+//	→ RRC matched filter (5 sps at 24 kSa/s → symbols) } receiver, basebandRX
 //
-// It takes the IQ source as a channel rather than an ALSA device so the chain
-// can also be driven from a recorded capture — see sx1255_capture_test.go.
-// Closing iqSamples shuts the whole chain down and closes the returned channel.
-func sx1255RXPipeline(iqSamples chan complex128) chan float32 {
-	return sx1255RXPipelineTuned(iqSamples, basebandDCAvgCntSX1255, rxScalingCoeffSX1255)
+// It takes IQ rather than an ALSA device so the chain can also be driven from
+// a recorded capture — see sx1255_capture_test.go.
+type sx1255RX struct {
+	iq       []complex128
+	dc       *ComplexDCRemoval
+	channel  *PolyphaseDecimator
+	demod    *FMDemodAFC
+	hz       *Scaler[float64]
+	baseband *basebandRX
 }
 
-// sx1255RXPipelineTuned is sx1255RXPipeline with the two empirical parameters
-// exposed, so they can be swept against a recorded capture.
-func sx1255RXPipelineTuned(iqSamples chan complex128, basebandDCAvgCnt int, scalingCoeff float64) chan float32 {
+func newSX1255RX() *sx1255RX {
+	return newSX1255RXTuned(basebandDCAvgCntSX1255, rxScalingCoeffSX1255)
+}
+
+// newSX1255RXTuned is newSX1255RX with the two empirical parameters exposed,
+// so they can be swept against a recorded capture.
+func newSX1255RXTuned(basebandDCAvgCnt int, scalingCoeff float64) *sx1255RX {
 	// DC removal (exponential moving average high-pass)
-	dcr := NewComplexDCRemoval(iqSamples, 0.9999)
+	dc := NewComplexDCRemoval(0.9999)
 
 	// Polyphase decimating FIR: 125 kSa/s → 25 kSa/s
 	// Channel filter: 12.5 kHz bandwidth at 125 kSa/s input
@@ -522,7 +514,7 @@ func sx1255RXPipelineTuned(iqSamples chan complex128, basebandDCAvgCnt int, scal
 	// demodulator, and a clean signal came out with about 2% bit errors.
 	// At 25 kSa/s the same capture decodes with about 0.05%.
 	channelTaps := designChannelFilter(12500, float64(sampleRateSX1255), 200)
-	decimator := NewPolyphaseDecimator(dcr.Source(), channelTaps, 5)
+	channel := NewPolyphaseDecimator(channelTaps, 5)
 
 	// FM demodulator and software AFC: complex IQ → instantaneous frequency
 	// (radians/sample) with the carrier offset removed.
@@ -546,11 +538,11 @@ func sx1255RXPipelineTuned(iqSamples chan complex128, basebandDCAvgCnt int, scal
 	// converges within the preamble instead of starting from whatever the
 	// idle noise averaged to (see FMDemodAFC). The power averages are about
 	// 1 ms and 100 ms at 25 kSa/s. A count below 2 turns the AFC off.
-	demodulated := NewFMDemodAFC(decimator.Source(), basebandDCAvgCnt, 25, 2500).Source()
+	demod := NewFMDemodAFC(basebandDCAvgCnt, 25, 2500)
 
 	// Radians per sample → Hz of deviation, the unit of the shared baseband
 	// receiver.
-	hz := NewScaler(demodulated, sx1255DemodRate/(2*math.Pi))
+	hz := NewScaler(sx1255DemodRate / (2 * math.Pi))
 
 	// No IIR pre-emphasis filter — that's CC1200-specific. The FM demodulator
 	// output doesn't need the same compensation as the CC1200's baseband.
@@ -558,10 +550,29 @@ func sx1255RXPipelineTuned(iqSamples chan complex128, basebandDCAvgCnt int, scal
 	// Shared baseband receiver: rational resampler 25 kSa/s → 24 kSa/s (ratio
 	// 24/25), then RRC matched filter → symbols. scalingCoeff is per radian
 	// per sample at sx1255DemodRate, so restate it per Hz.
-	symbols, err := basebandRXSymbolsScaled(hz.Source(), sx1255DemodRate, scalingCoeff*2*math.Pi/sx1255DemodRate)
+	baseband, err := newBasebandRXScaled(sx1255DemodRate, scalingCoeff*2*math.Pi/sx1255DemodRate)
 	if err != nil {
 		// sx1255DemodRate is a supported rate.
 		panic(err)
 	}
-	return symbols
+	return &sx1255RX{dc: dc, channel: channel, demod: demod, hz: hz, baseband: baseband}
+}
+
+// ProcessRaw is Process for IQ as read from ALSA: stereo S32_LE, left=I,
+// right=Q. The SX1255 data is MSB-aligned within 32-bit frames.
+func (rx *sx1255RX) ProcessRaw(raw []byte) []float32 {
+	rx.iq = rx.iq[:0]
+	for ; len(raw) >= bytesPerIQSX1255; raw = raw[bytesPerIQSX1255:] {
+		i := int32(binary.LittleEndian.Uint32(raw[0:4]))
+		q := int32(binary.LittleEndian.Uint32(raw[4:8]))
+		// Normalize int32 to float64 [-1.0, 1.0]
+		rx.iq = append(rx.iq, complex(float64(i)/2147483648.0, float64(q)/2147483648.0))
+	}
+	return rx.Process(rx.iq)
+}
+
+// Process returns the symbols for a block of IQ. They are overwritten by the
+// next call.
+func (rx *sx1255RX) Process(iq []complex128) []float32 {
+	return rx.baseband.Process(rx.hz.Process(rx.demod.Process(rx.channel.Process(rx.dc.Process(iq)))))
 }
