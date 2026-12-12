@@ -513,7 +513,12 @@ func newSX1255RXTuned(basebandDCAvgCnt int, scalingCoeff float64) *sx1255RX {
 	// too little room around an M17 signal (about ±4.8 kHz) for the FM
 	// demodulator, and a clean signal came out with about 2% bit errors.
 	// At 25 kSa/s the same capture decodes with about 0.05%.
-	channelTaps := designChannelFilter(12500, float64(sampleRateSX1255), 200)
+	//
+	// The passband is rounded off, 1.5 dB down at 4 kHz: recordings of real
+	// radios have fewer bit errors that way than with a flat one. Rounding it
+	// more costs signals that are 2 kHz or more off frequency.
+	channelTaps := softenFilter(designChannelFilter(12500, float64(sampleRateSX1255), 170),
+		1.5, 4000, float64(sampleRateSX1255), 15)
 	channel := NewPolyphaseDecimator(channelTaps, 5)
 
 	// FM demodulator and software AFC: complex IQ → instantaneous frequency

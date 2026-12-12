@@ -224,24 +224,13 @@ func (f *PolyphaseDecimator) process(sample complex128) {
 		return
 	}
 
-	// Compute the polyphase output.
-	// The most recent sample (just stored) corresponds to phase M-1
-	// (the last sample in the decimation block). Walking backwards:
-	//   buffer[bufIdx-1] = newest = phase M-1
-	//   buffer[bufIdx-2] = phase M-2
-	//   ...
-	//   buffer[bufIdx-M] = phase 0 (oldest in this block)
-	//
-	// For each phase p, we apply subfilter E_p to samples spaced M apart.
-	// Phase p's samples in the buffer are at positions: bufIdx-M+p, bufIdx-2M+p, ...
+	// Compute the polyphase output. x[nM] is the newest sample, so subfilter
+	// E_p starts at the sample p before it and steps back M at a time.
 	var acc complex128
 	M := f.decimFactor
 	tapsPerPhase := len(f.phases[0])
 	for p := range M {
-		// Starting position for this phase: the sample that arrived at
-		// position p within the most recent block (0 = oldest, M-1 = newest).
-		// In the circular buffer, that's at bufIdx - M + p.
-		startIdx := f.bufIdx - M + p
+		startIdx := f.bufIdx - 1 - p
 		if startIdx < 0 {
 			startIdx += len(f.buffer)
 		}
@@ -432,6 +421,28 @@ func designChannelFilter(channelBWHz, sampleRate float64, numTaps int) []float64
 	// For a 12.5 kHz channel at 125 kSa/s: cutoff = 6250 / 62500 = 0.1
 	cutoffNorm := channelBWHz / sampleRate // channelBW/2 divided by Fs/2 = channelBW/Fs
 	return designLowpassFIR(numTaps, cutoffNorm, 1)
+}
+
+// softenFilter rounds off a lowpass filter's passband: it convolves the taps
+// with a Gaussian of unit gain at DC whose response is down by dB at hz. The
+// result is 2*reach taps longer, where reach is the Gaussian's half-length.
+func softenFilter(taps []float64, dB, hz, sampleRate float64, reach int) []float64 {
+	// The response exp(-k·f²) has the impulse response exp(-(π·t)²/k).
+	k := dB * math.Ln10 / 20 / (hz * hz)
+	g := make([]float64, 2*reach+1)
+	var sum float64
+	for i := range g {
+		t := math.Pi * float64(i-reach) / sampleRate
+		g[i] = math.Exp(-t * t / k)
+		sum += g[i]
+	}
+	out := make([]float64, len(taps)+2*reach)
+	for i, a := range taps {
+		for j, b := range g {
+			out[i+j] += a * b / sum
+		}
+	}
+	return out
 }
 
 // ==========================================================================

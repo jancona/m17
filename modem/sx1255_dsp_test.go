@@ -3,6 +3,7 @@ package modem
 import (
 	"math"
 	"math/cmplx"
+	"math/rand"
 	"testing"
 )
 
@@ -233,5 +234,74 @@ func TestPolyphaseDecimator(t *testing.T) {
 				i, diff, expectedPhaseInc, phaseErr)
 			break // don't spam
 		}
+	}
+}
+
+// TestPolyphaseDecimatorIsFIR: the decimator gives the same output as running
+// the whole filter and keeping every decimFactor'th sample.
+func TestPolyphaseDecimatorIsFIR(t *testing.T) {
+	const decimFactor = 5
+	taps := designChannelFilter(12500, sampleRateSX1255, 200)
+	r := rand.New(rand.NewSource(1))
+	in := make([]complex128, 2000)
+	for i := range in {
+		in[i] = complex(r.NormFloat64(), r.NormFloat64())
+	}
+	out := NewPolyphaseDecimator(taps, decimFactor).Process(in)
+	if len(out) != len(in)/decimFactor {
+		t.Fatalf("%d outputs, want %d", len(out), len(in)/decimFactor)
+	}
+	for n, got := range out {
+		newest := (n+1)*decimFactor - 1
+		var want complex128
+		for k, tap := range taps {
+			if newest-k >= 0 {
+				want += in[newest-k] * complex(tap, 0)
+			}
+		}
+		if cmplx.Abs(got-want) > 1e-12 {
+			t.Fatalf("output %d is %v, want %v", n, got, want)
+		}
+	}
+}
+
+// TestSX1255ChannelRejection: the receive chain's channel filter passes the
+// signal and removes neighboring channels.
+func TestSX1255ChannelRejection(t *testing.T) {
+	for _, tt := range []struct{ hz, min, max float64 }{
+		{0, -0.1, 0.1},
+		{2400, -0.7, -0.4},
+		{4000, -1.7, -1.3},
+		{12500, -300, -70},
+		{20000, -300, -70},
+		{-25000, -300, -70},
+		{50000, -300, -70},
+	} {
+		in := make([]complex128, 5000)
+		for i := range in {
+			in[i] = cmplx.Rect(1, 2*math.Pi*tt.hz*float64(i)/sampleRateSX1255)
+		}
+		out := newSX1255RX().channel.Process(in)
+		db := 20 * math.Log10(cmplx.Abs(out[len(out)-1]))
+		if db < tt.min || db > tt.max {
+			t.Errorf("%+.0f Hz: gain %.1f dB, want %.1f to %.1f", tt.hz, db, tt.min, tt.max)
+		}
+	}
+}
+
+// TestSX1255StrongNeighbor: a packet decodes with a signal 20 dB stronger
+// 25 kHz away.
+func TestSX1255StrongNeighbor(t *testing.T) {
+	iq := synthPacket(t, 300, "the quick brown fox jumps over the lazy dog")
+	other := synthPacket(t, 0, "an unrelated transmission on another channel, at the same time")
+	for i := range iq {
+		iq[i] += other[(i+3000)%len(other)] * cmplx.Rect(10, 2*math.Pi*25000*float64(i)/sampleRateSX1255)
+	}
+	lsf, pk := decodeIQ(iq, newSX1255RX())
+	if len(lsf) != 1 || len(pk) != 1 {
+		t.Fatalf("decoded %d LSF and %d packets, want 1 and 1", len(lsf), len(pk))
+	}
+	if lsf[0] > 0.5 || pk[0] > 0.5 {
+		t.Errorf("LSF BER %.2f%%, packet BER %.2f%%, want under 0.5%%", lsf[0], pk[0])
 	}
 }
