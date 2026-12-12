@@ -601,7 +601,12 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		g.lastLSF = &lsf
 		// Provide a backstop if we don't receive a last frame packet
 		var t *time.Timer
-		t = time.AfterFunc(time.Second, func() { g.netStreamTimedOut(t) })
+		t = time.AfterFunc(time.Second, func() {
+			g.netStreamMutex.Lock() // held while t is set
+			fired := t
+			g.netStreamMutex.Unlock()
+			g.netStreamTimedOut(fired)
+		})
 		g.lastFrameTimer = t
 	} else {
 		g.lastFrameTimer.Reset(time.Second)
