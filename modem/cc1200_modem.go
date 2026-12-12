@@ -165,6 +165,10 @@ const txTimeout = endTXWait + 2*m17.FrameTime
 // write, and switching off sooner clips the EOT.
 const packetEndMargin = 2 * m17.FrameTime
 
+// cc1200TXBlock is the number of baseband samples, one byte each, in a TX-data
+// command: 40 ms. The firmware takes no other size (its BSB_SIZE).
+const cc1200TXBlock = samplesPerSecond * int(m17.FrameTime/time.Millisecond) / 1000
+
 // Values calculated by SP5WWP to apply a 48us pre-emphasis
 var iirBParam = []float64{2.8233128196365653, -1.0349763850514728}
 var iirAParam = []float64{1.0, 0.7883364345850924}
@@ -184,6 +188,7 @@ type CC1200 struct {
 	txState    int         // protected by mutex
 	txStreamID uint16      // stream being transmitted; only TransmitVoiceStream uses it
 	txLICH     lichCounter // its LICH_CNT; only TransmitVoiceStream uses it
+	txPending  []byte      // baseband short of a whole block; only the transmitting goroutine uses it
 	txTimer    *time.Timer
 	cmdSource  chan commandV2
 	nRST       gpioLine
@@ -511,16 +516,10 @@ func (m *CC1200) TransmitPacket(p m17.Packet) error {
 
 	// writeSymbols returns once the modem has buffered the symbols, which
 	// for a long packet is several hundred ms before they are on the air.
-	// Count them, so TX stays on until the last one has gone out.
+	// Count their samples, which include the filter's tail after the EOT, so
+	// TX stays on until the last one has gone out.
 	started := time.Now()
 	sent := 0
-	write := func(syms []m17.Symbol) error {
-		err := m.writeSymbols(syms)
-		if err == nil {
-			sent += len(syms)
-		}
-		return err
-	}
 
 	// Preamble, LSF, packet frames, EOT
 	bursts, err := packetBursts(p)
@@ -528,13 +527,18 @@ func (m *CC1200) TransmitPacket(p m17.Packet) error {
 		return err
 	}
 	for _, syms := range bursts {
-		err = write(syms)
+		n, err := m.writeSymbols(syms)
 		if err != nil {
 			return fmt.Errorf("failed to send packet: %w", err)
 		}
+		sent += n
+	}
+	err = m.flushTXData()
+	if err != nil {
+		return fmt.Errorf("failed to send packet: %w", err)
 	}
 	log.Printf("[DEBUG] Finished TransmitPacket")
-	onAir := started.Add(time.Duration(sent) * m17.FrameTime / m17.SymbolsPerFrame)
+	onAir := started.Add(time.Duration(sent) * time.Second / samplesPerSecond)
 	wait := time.Until(onAir.Add(packetEndMargin))
 	m.txTimer.Reset(wait + txTimeout)
 	time.Sleep(wait)
@@ -579,12 +583,16 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		time.Sleep(10 * time.Millisecond)
 	}
 	for _, syms := range bursts {
-		err = m.writeSymbols(syms)
+		_, err = m.writeSymbols(syms)
 		if err != nil {
 			return fmt.Errorf("failed to send stream: %w", err)
 		}
 	}
 	if sd.LastFrame {
+		err = m.flushTXData()
+		if err != nil {
+			return fmt.Errorf("failed to send stream: %w", err)
+		}
 		log.Printf("[DEBUG] Finished TransmitVoiceStream")
 		time.Sleep(endTXWait)
 		log.Printf("[DEBUG] Finished TransmitVoiceStream wait")
@@ -596,6 +604,8 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 
 func (m *CC1200) startTX() error {
 	log.Printf("[DEBUG] startTX()")
+	// Drop what a transmission that was cut off left behind
+	m.txPending = nil
 	err := m.commandWithErrResponse(newCommandV2(cc1200CmdTXStart, []byte{1}))
 	if err != nil {
 		log.Printf("[ERROR] startTX(): %v", err)
@@ -749,12 +759,47 @@ func (m *CC1200) setFreqCorrection(corr int16) error {
 	}
 	return nil
 }
-func (m *CC1200) writeSymbols(symbols []m17.Symbol) error {
+
+// writeSymbols modulates symbols and sends the baseband to the modem in whole
+// blocks. It returns the number of samples the symbols came to.
+//
+// A frame of symbols is one block, but an EOT also brings the filter's tail.
+// Samples short of a block are held back for the next call, so that when one
+// stream takes over from another, the new one's preamble follows the old one's
+// tail directly. Padding there instead would leave an extra 40 ms in the
+// modem's buffer for the rest of a live stream, about 320 ms by its EOT, which
+// is all that endTXWait allows for. At the end of the transmission, flushTXData sends what is held back.
+func (m *CC1200) writeSymbols(symbols []m17.Symbol) (int, error) {
 	baseband := m.txMod.Modulate(symbols)
-	buf := make([]byte, len(baseband))
-	for i, hz := range baseband {
-		buf[i] = byte(int8(hz * cc1200TXUnitsPerHz))
+	for _, hz := range baseband {
+		m.txPending = append(m.txPending, byte(int8(hz*cc1200TXUnitsPerHz)))
 	}
+	for len(m.txPending) >= cc1200TXBlock {
+		block := m.txPending[:cc1200TXBlock]
+		m.txPending = m.txPending[cc1200TXBlock:]
+		err := m.writeTXBlock(block)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return len(baseband), nil
+}
+
+// flushTXData ends a transmission: it sends the samples writeSymbols held
+// back, if any, with zeros (unmodulated carrier) to fill the block.
+func (m *CC1200) flushTXData() error {
+	if len(m.txPending) == 0 {
+		return nil
+	}
+	block := make([]byte, cc1200TXBlock)
+	copy(block, m.txPending)
+	m.txPending = nil
+	return m.writeTXBlock(block)
+}
+
+// writeTXBlock sends one block of cc1200TXBlock samples, waiting for room in
+// the modem's buffer.
+func (m *CC1200) writeTXBlock(buf []byte) error {
 	if m.debugLog != nil {
 		_, err := m.debugLog.Write(buf)
 		if err != nil {
