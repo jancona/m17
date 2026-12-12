@@ -129,10 +129,9 @@ func (g *Gateway) sayCallsign(callsign string) []byte {
 	return padClip(contents)
 }
 
+// playMessage transmits an announcement. Call it through speak.
 func (g *Gateway) playMessage(msg ...string) error {
-	log.Printf("[DEBUG] playMessage() setState(LocalCommand)")
-	defer g.setState(Idle)
-	defer g.holdVoice()()
+	log.Printf("[DEBUG] playMessage(%q)", msg)
 	lsf, err := m17.NewLSF(m17.DestinationAll, g.encodedCallsign.Callsign(), m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
 	if err != nil {
 		return fmt.Errorf("unable to make LSF: %w", err)
@@ -172,9 +171,7 @@ func (g *Gateway) playMessage(msg ...string) error {
 	}
 	// Send silent frame followed by EOT
 	fn |= 0x8000
-	err = g.sendSilence(sid, &fn, lsf, m17.FrameTime)
-	log.Printf("[DEBUG] playMessage() setState(Idle)")
-	return err
+	return g.sendSilence(sid, &fn, lsf, m17.FrameTime)
 }
 
 func (g *Gateway) sendSilence(sid uint16, fn *uint16, lsf m17.LSF, duration time.Duration) error {
@@ -199,35 +196,83 @@ func (g *Gateway) echoStreamRecord(sd m17.StreamDatagram) {
 	// log.Printf("[DEBUG] echoStreamRecord(%v)", sd)
 	g.echoStream = append(g.echoStream, sd)
 }
-func (g *Gateway) echoStreamEnd() error {
-	defer g.setState(Idle)
-	var err error
-	if g.getState() == Echo {
-		defer g.holdVoice()()
-		log.Printf("[DEBUG] echoStreamEnd() %d frames", len(g.echoStream))
-		time.Sleep(250 * time.Millisecond)
-		sid := uint16(rand.Intn(0x10000))
-		sent := 0
-		for i, sd := range g.echoStream {
-			sd.StreamID = sid
-			sd.LSF.Dst = sd.LSF.Src
-			sd.LSF.Src = g.encodedCallsign
-			sd.LSF.CalcCRC()
-			if i == 0 {
-				end := g.reportOwnVoice(*sd.LSF)
-				defer func() { end(sent) }()
-			}
-			// log.Printf("[DEBUG] echoStreamEnd id: %04x, fn: %04x, last: %v, payload: [% 02x]", sd.StreamID, sd.FrameNumber, sd.LastFrame, sd.Payload)
-			err = g.modem.TransmitVoiceStream(sd)
-			if err != nil {
-				log.Printf("[ERROR] Error transmitting voice stream in echoStreamEnd(): %v", err)
-				break
-			}
-			g.voiceSent()
-			sent++
-		}
-	}
+
+// echoStreamEnd hands the finished recording over to be played back. The
+// playback owns it from here on: the next recording starts a new one.
+func (g *Gateway) echoStreamEnd() {
+	recording := g.echoStream
 	g.echoStream = nil
-	log.Printf("[DEBUG] echoStreamEnd() setState(Idle)")
-	return err
+	log.Printf("[DEBUG] echoStreamEnd() %d frames", len(recording))
+	g.speak(func() error { return g.playEcho(recording) })
+}
+
+// playEcho transmits a recorded over back to its sender. Call it through
+// speak.
+func (g *Gateway) playEcho(recording []m17.StreamDatagram) error {
+	time.Sleep(250 * time.Millisecond)
+	sid := uint16(rand.Intn(0x10000))
+	sent := 0
+	for i, sd := range recording {
+		lsf := *sd.LSF
+		lsf.Dst = lsf.Src
+		lsf.Src = g.encodedCallsign
+		lsf.CalcCRC()
+		sd.LSF = &lsf
+		sd.StreamID = sid
+		if i == 0 {
+			end := g.reportOwnVoice(lsf)
+			defer func() { end(sent) }()
+		}
+		// log.Printf("[DEBUG] playEcho id: %04x, fn: %04x, last: %v, payload: [% 02x]", sd.StreamID, sd.FrameNumber, sd.LastFrame, sd.Payload)
+		err := g.modem.TransmitVoiceStream(sd)
+		if err != nil {
+			return fmt.Errorf("unable to send echo frame: %w", err)
+		}
+		g.voiceSent()
+		sent++
+	}
+	return nil
+}
+
+// ownVoiceQueueLen bounds the echoes and announcements waiting for the one
+// on the air; more are dropped.
+const ownVoiceQueueLen = 4
+
+// speak transmits something of the gateway's own, an echo or an
+// announcement, by calling play on another goroutine. They go out one at a
+// time, in order: two at once would take the transmitter from each other
+// frame by frame. Other voice is held back (holdVoice) from before speak
+// returns until the last one waiting has finished.
+func (g *Gateway) speak(play func() error) {
+	g.ownVoiceMutex.Lock()
+	defer g.ownVoiceMutex.Unlock()
+	if g.speaking {
+		if len(g.ownVoiceQueue) >= ownVoiceQueueLen {
+			log.Printf("[INFO] Too many echoes and announcements waiting; dropping one")
+			return
+		}
+		g.ownVoiceQueue = append(g.ownVoiceQueue, play)
+		return
+	}
+	g.speaking = true
+	go g.sendOwnVoice(play, g.holdVoice())
+}
+
+// sendOwnVoice calls play, then whatever was queued meanwhile, then release.
+func (g *Gateway) sendOwnVoice(play func() error, release func()) {
+	for {
+		if err := play(); err != nil {
+			log.Printf("[ERROR] Error transmitting the gateway's own voice: %v", err)
+		}
+		g.ownVoiceMutex.Lock()
+		if len(g.ownVoiceQueue) == 0 {
+			g.speaking = false
+			release()
+			g.ownVoiceMutex.Unlock()
+			return
+		}
+		play = g.ownVoiceQueue[0]
+		g.ownVoiceQueue = g.ownVoiceQueue[1:]
+		g.ownVoiceMutex.Unlock()
+	}
 }

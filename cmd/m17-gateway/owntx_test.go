@@ -59,7 +59,6 @@ func ownTXGateway(t *testing.T) (*Gateway, *recordingModem, *eventReporter) {
 
 func recordEcho(t *testing.T, g *Gateway, frames ...uint16) {
 	t.Helper()
-	g.setState(Echo)
 	g.echoStreamStart()
 	for _, fn := range frames {
 		lsf, err := m17.NewLSF("#ECHO", "N1ADJ", m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
@@ -77,9 +76,8 @@ func TestOwnVoiceReported(t *testing.T) {
 	t.Run("echo", func(t *testing.T) {
 		g, _, r := ownTXGateway(t)
 		recordEcho(t, g, 0, 1, 2|0x8000)
-		if err := g.echoStreamEnd(); err != nil {
-			t.Fatal(err)
-		}
+		g.echoStreamEnd()
+		waitOwnVoice(t, g)
 		if got, want := r.got(), []string{"start network N1ADJ G>N1ADJ", "end network 3"}; !slices.Equal(got, want) {
 			t.Errorf("reports %q, want %q", got, want)
 		}
@@ -135,9 +133,8 @@ func TestOwnVoiceReportsDontOverlap(t *testing.T) {
 				}
 			}
 		}
-		if err := g.echoStreamEnd(); err != nil {
-			t.Fatal(err)
-		}
+		g.echoStreamEnd()
+		waitOwnVoice(t, g)
 		got := r.got()
 		if len(got) != 3 || got[0] != "start network N1ADJ G>N1ADJ" || !strings.HasPrefix(got[1], "end network ") || got[2] != "start network W7GKB D>@ALL" {
 			t.Errorf("reports %q", got)
@@ -150,9 +147,8 @@ func TestOwnVoiceReportsDontOverlap(t *testing.T) {
 			t.Fatal(err)
 		}
 		recordEcho(t, g, 0, 1|0x8000)
-		if err := g.echoStreamEnd(); err != nil {
-			t.Fatal(err)
-		}
+		g.echoStreamEnd()
+		waitOwnVoice(t, g)
 		if got, want := r.got(), []string{"start network W7GKB D>@ALL"}; !slices.Equal(got, want) {
 			t.Errorf("reports %q, want %q", got, want)
 		}

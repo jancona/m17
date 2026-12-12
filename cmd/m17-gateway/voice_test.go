@@ -93,25 +93,16 @@ func TestNetVoiceWaitsForSpeaking(t *testing.T) {
 func TestOwnVoiceNotInterrupted(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		speak func(g *Gateway) error
+		speak func(g *Gateway)
 		want  []uint16 // the gateway's own frames
 	}{
-		{"announcement", func(g *Gateway) error {
+		{"announcement", func(g *Gateway) {
 			g.audioClips = map[string][]byte{"welcome": make([]byte, 2*16)}
-			return g.playMessage("welcome")
+			g.speak(func() error { return g.playMessage("welcome") })
 		}, []uint16{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 | 0x8000}},
-		{"echo", func(g *Gateway) error {
-			lsf, err := m17.NewLSF("#ECHO", "N1ADJ", m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
-			if err != nil {
-				return err
-			}
-			g.setState(Echo)
-			g.echoStreamStart()
-			for _, fn := range []uint16{0, 1, 2 | 0x8000} {
-				l := lsf
-				g.echoStreamRecord(m17.NewStreamDatagram(0x2222, fn, &l, make([]byte, 16)))
-			}
-			return g.echoStreamEnd()
+		{"echo", func(g *Gateway) {
+			recordEcho(t, g, 0, 1, 2|0x8000)
+			g.echoStreamEnd()
 		}, []uint16{0, 1, 2 | 0x8000}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,9 +134,8 @@ func TestOwnVoiceNotInterrupted(t *testing.T) {
 					arriving = true
 				}
 			}
-			if err := tc.speak(g); err != nil {
-				t.Fatal(err)
-			}
+			tc.speak(g)
+			waitOwnVoice(t, g)
 			arriving = false
 			send(netFN | 0x8000)
 			want := append(tc.want, netFN|0x8000)
