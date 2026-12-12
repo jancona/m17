@@ -16,7 +16,8 @@ import (
 //     that radio off);
 //   - a packet starts at least packetGap after the gateway's own last
 //     transmission, a packet or a voice frame (from the reflector, or its
-//     local replies); and
+//     local replies), and not while any of those replies are still to come;
+//     and
 //   - only one goroutine calls the modem to transmit a packet.
 //
 // The channel is timed from the last frame received or sent, not from the
@@ -141,5 +142,10 @@ func (g *Gateway) waitForChannel() {
 func (g *Gateway) channelWait(now time.Time) time.Duration {
 	g.stateMutex.Lock()
 	defer g.stateMutex.Unlock()
-	return max(g.lastRX.Add(g.rxHoldoff).Sub(now), g.lastTX.Add(g.packetGap).Sub(now))
+	wait := max(g.lastRX.Add(g.rxHoldoff).Sub(now), g.lastTX.Add(g.packetGap).Sub(now))
+	if g.ownTX.Load() > 0 {
+		// Between two echoes or announcements, say
+		wait = max(wait, channelPoll)
+	}
+	return wait
 }

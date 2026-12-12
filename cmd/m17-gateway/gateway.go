@@ -397,6 +397,9 @@ func setupLogging(c config) {
 	log.Print("[DEBUG] Debug is on")
 }
 
+// gatewayState is what the gateway is receiving. It says nothing about
+// what it is transmitting: an echo or announcement plays after the over
+// that asked for it has ended and the state is Idle again (see speak).
 type gatewayState int
 
 const (
@@ -405,8 +408,8 @@ const (
 	RFPacketRX
 	NetStreamRX
 	NetPacketRX
-	Echo
-	LocalCommand
+	Echo         // an over to be played back, being recorded
+	LocalCommand // an over that asks for an announcement
 )
 
 // Gateway connects to a reflector, converts traffic to/from audio format on stdout,
@@ -451,8 +454,16 @@ type Gateway struct {
 	ownTX           atomic.Int32 // the gateway's own transmissions under way: announcements and echoes
 	rfToLegacy      bool         // the current RF stream is going to a legacy reflector
 	rfDirectLogged  bool         // and a warning that it will probably be dropped was logged
-	echoStream      []m17.StreamDatagram
-	audioClips      map[string][]byte
+	rfHeld          bool         // the current RF stream's repeat is being held back
+	// The echo being recorded; only the decoder's goroutine uses it
+	echoStream []m17.StreamDatagram
+	// Once running, only used through speak
+	audioClips map[string][]byte
+
+	// Echoes and announcements go out one at a time (see speak)
+	ownVoiceMutex sync.Mutex
+	speaking      bool           // one is going out
+	ownVoiceQueue []func() error // and these are waiting for it
 }
 
 func NewGateway(cfg config, modem modem.Modem) (*Gateway, error) {
@@ -635,9 +646,6 @@ func (g *Gateway) netStreamTimedOut(t *time.Timer) {
 	g.report().voiceEnd("network", g.lastLSF, int(g.lastNetFN)+1, 0, true)
 	g.clearNetStream()
 	g.netStreamMutex.Unlock()
-	if g.getState() == Echo {
-		g.echoStreamEnd()
-	}
 }
 
 // clearNetStream forgets the reflector voice stream. Must be called with
@@ -648,8 +656,9 @@ func (g *Gateway) clearNetStream() {
 	g.lastLSF = nil
 }
 
-// holdVoice holds reflector voice back while the gateway transmits
-// something of its own, until the returned function is called. Holds nest.
+// holdVoice holds reflector voice and repeated local RF back while the
+// gateway transmits something of its own, until the returned function is
+// called. Holds nest.
 func (g *Gateway) holdVoice() func() {
 	g.ownTX.Add(1)
 	return func() { g.ownTX.Add(-1) }
@@ -688,6 +697,7 @@ func (g *Gateway) receivedRFLSF(lsf m17.LSF, ber float64) error {
 			// mid-stream cannot readdress it partway through.
 			g.rfToLegacy = g.inetClient != nil && g.inetClient.Legacy()
 			g.rfDirectLogged = false
+			g.rfHeld = false
 			g.setState(RFStreamRX)
 		}
 		// TODO: Should we be sending the RF LSF here?
@@ -713,7 +723,19 @@ func (g *Gateway) receivedRFStreamFrame(lsf m17.LSF, payload []byte, sid, fn uin
 		if g.inetClient != nil {
 			err = g.inetClient.SendStream(g.streamForReflector(sd))
 		}
-		if g.duplex {
+		// The gateway's own voice, once started, isn't interrupted: as with
+		// reflector voice, hold the repeat back and join it once the
+		// gateway has finished.
+		held := g.duplex && g.ownTX.Load() > 0
+		if held != g.rfHeld {
+			if held {
+				log.Printf("[DEBUG] Not repeating RF voice stream %04x during the gateway's own voice", sid)
+			} else {
+				log.Printf("[DEBUG] Repeating RF voice stream %04x from frame %04x", sid, fn&0x7fff)
+			}
+			g.rfHeld = held
+		}
+		if g.duplex && !held {
 			// Replace META with Extended Callsign Data
 			sd.LSF.SetECD(&sd.LSF.Src, nil)
 			sd.LSF.Src = g.encodedCallsign
@@ -745,21 +767,24 @@ func (g *Gateway) receivedRFStreamLICH(lsf m17.LSF, ber float64) error {
 }
 func (g *Gateway) receivedRFStreamEOT(lsf m17.LSF, sid, fn uint16, ber float64) error {
 	g.rxStreamEnded()
-	switch g.getState() {
+	state := g.getState()
+	// The over has ended, so the next one is received whether or not the
+	// gateway is still transmitting its answer to this one.
+	log.Printf("[DEBUG] receivedRFStreamEOT() setState(Idle)")
+	g.setState(Idle)
+	switch state {
 	case Echo:
-		go g.echoStreamEnd()
+		g.echoStreamEnd()
 	case LocalCommand:
 		switch lsf.Dst.Callsign() {
 		case "/INFO", "#INFO":
 			if g.inetClient != nil {
-				go g.playMessage("welcome", "callsign", "is_linked_to", g.inetClient.Name+" "+string(g.inetClient.Module))
+				linkedTo := g.inetClient.Name + " " + string(g.inetClient.Module)
+				g.speak(func() error { return g.playMessage("welcome", "callsign", "is_linked_to", linkedTo) })
 			} else {
-				go g.playMessage("welcome", "callsign", "is_unlinked")
+				g.speak(func() error { return g.playMessage("welcome", "callsign", "is_unlinked") })
 			}
 		}
-	case RFStreamRX:
-		log.Printf("[DEBUG] receivedRFStreamEOT() setState(Idle)")
-		g.setState(Idle)
 	}
 	// Aggregate decode quality over the whole stream. Logged here as well as to
 	// the dashboard because it is the one number to compare when tuning receive
@@ -787,11 +812,9 @@ func (g *Gateway) receivedRFPacket(lsf m17.LSF, payload []byte, ber float64) err
 	g.report().packet("rf", &lsf, &p, ber)
 	switch lsf.Dst.Callsign() {
 	case "/ECHO", "#ECHO":
-		g.setState(Echo)
 		log.Printf("[DEBUG] receivedRFPacket() Echo")
 		go g.echoPacket(p)
 	case "/INFO", "#INFO":
-		g.setState(LocalCommand)
 		log.Printf("[DEBUG] receivedRFPacket() Info")
 		go g.infoPacket(p)
 	default:
@@ -883,7 +906,6 @@ func (g *Gateway) Close() {
 }
 
 func (g *Gateway) echoPacket(p m17.Packet) error {
-	defer g.setState(Idle)
 	var err error
 	log.Printf("[DEBUG] echoPacket(%v)", p)
 	p.LSF.Dst = p.LSF.Src
@@ -894,7 +916,6 @@ func (g *Gateway) echoPacket(p m17.Packet) error {
 }
 
 func (g *Gateway) infoPacket(p m17.Packet) error {
-	defer g.setState(Idle)
 	var err error
 	log.Printf("[DEBUG] infoPacket(%v)", p)
 	p.LSF.Dst = p.LSF.Src
