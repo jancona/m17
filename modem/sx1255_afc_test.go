@@ -165,7 +165,7 @@ func synthPacket(t *testing.T, offHz float64, text string) []complex128 {
 	}
 	syms = m17.AppendEOT(syms)
 	shaper := NewTXPulseShaper(rrcTaps5, 5)
-	rs := NewBatchResampler(125, 24)
+	rs := NewRationalResampler(125, 24)
 	fm := NewBatchFMModulator(float64(sampleRateSX1255))
 	bb := shaper.Process(syms)
 	for i := range bb {

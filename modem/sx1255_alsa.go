@@ -460,9 +460,8 @@ func (m *SX1255) modulate(symbols []m17.Symbol) []complex128 {
 	return m.txFMMod.Modulate(baseband125k, 1.0)
 }
 
-// sx1255WriteIQ packs complex128 IQ samples as stereo S32_LE and writes
-// them to the ALSA playback device.
-func (m *SX1255) sx1255WriteIQ(iq []complex128) error {
+// packIQ packs IQ samples as stereo S32_LE, the format of the playback device.
+func packIQ(iq []complex128) []byte {
 	const bytesPerFrame = 8 // 2 channels × 4 bytes (S32_LE)
 	buf := make([]byte, len(iq)*bytesPerFrame)
 
@@ -490,7 +489,12 @@ func (m *SX1255) sx1255WriteIQ(iq []complex128) error {
 		binary.LittleEndian.PutUint32(buf[offset:offset+4], uint32(iSample))
 		binary.LittleEndian.PutUint32(buf[offset+4:offset+8], uint32(qSample))
 	}
+	return buf
+}
 
+// sx1255WriteIQ writes IQ samples to the ALSA playback device.
+func (m *SX1255) sx1255WriteIQ(iq []complex128) error {
+	buf := packIQ(iq)
 	frames := len(iq)
 	err := m.playDev.Write(buf, frames)
 	if err != nil {
