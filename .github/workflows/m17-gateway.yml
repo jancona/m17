@@ -44,7 +44,9 @@ jobs:
       run: go mod download
     
     - name: Run tests
-      run: go test .
+      # All but the GUI client, which has no tests and needs graphics libraries
+      # to compile.
+      run: go test $(go list ./... | grep -v /cmd/m17-message)
     
     - name: Build m17-gateway for Raspberry Pi (ARM64)
       run: |
