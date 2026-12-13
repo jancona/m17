@@ -91,10 +91,15 @@ func (s *symbolSearch) step(symbols []m17.Symbol) []m17.Symbol {
 	}
 }
 
+// nextSyncMargin is how many symbols before a frame's sync is due the search
+// for it starts. Between two frames a transmitter's symbol clock drifts by far
+// less than one symbol.
+const nextSyncMargin = 2
+
 // extractPayload takes the frame whose sync was found at the front of
 // symbols, at distance dist with offset dc fitted. It refines the timing over
 // the next sps/2 samples, removes the offset fitted there from the payload,
-// and returns the symbols after the frame (less some lookahead), the
+// and returns the symbols from just before the next sync is due, the
 // payload's soft bits and the final sync distance.
 func extractPayload(dist float32, dc float64, typ uint16, symbols []m17.Symbol, sps int) ([]m17.Symbol, []m17.SoftBit, float32) {
 	offset := 0
@@ -115,9 +120,11 @@ func extractPayload(dist float32, dc float64, typ uint16, symbols []m17.Symbol, 
 		pld[i] = symbols[i*sps] - m17.Symbol(dc)
 	}
 	softBits := m17.CalcSoftbits(pld)
-	// skip by most, but not all of the payload
-	// if we skip everything we miss the next packet for some reason.
-	symbols = symbols[(m17.SymbolsPerPayload-offset-16)*sps:]
+	// Skip to just before the next frame's sync. The search looks at a sync
+	// word with the 8 symbols before it, so those are the last of this payload.
+	// Starting any earlier lets the end of the payload pass for a sync, and the
+	// next frame is lost.
+	symbols = symbols[(m17.SymbolsPerPayload-8-nextSyncMargin)*sps:]
 	return symbols, softBits, dist
 }
 
