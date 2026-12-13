@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"github.com/jancona/m17"
 )
@@ -48,34 +49,45 @@ const (
 // see rxScalingCoeffSX1255 for how it was chosen.
 const rxScalingCoeffHz = rxScalingCoeffSX1255 * 2 * math.Pi / sx1255DemodRate
 
-// basebandRXSymbols builds the receive chain shared by every software
-// demodulator in this package:
+// basebandRX is the receive chain shared by every software demodulator in
+// this package:
 //
 //	baseband in Hz at sampleRate
 //	→ rational resampler to 24 kSa/s (omitted when sampleRate is 24000)
 //	→ RRC matched filter, scaled to symbol units
 //
-// The output is a symbol-unit signal at 5 samples per symbol, for
-// processSymbolStream. Closing hz closes the returned channel once the chain
-// has drained.
-func basebandRXSymbols(hz chan float64, sampleRate int) (chan float32, error) {
-	return basebandRXSymbolsScaled(hz, sampleRate, rxScalingCoeffHz)
+// The output is a symbol-unit signal at 5 samples per symbol, for a
+// symbolSearch.
+type basebandRX struct {
+	resampler *RationalResampler // nil at 24 kSa/s
+	matched   *SampleToSymbol
 }
 
-// basebandRXSymbolsScaled is basebandRXSymbols with the matched-filter
-// scaling exposed, so tests can sweep it.
-func basebandRXSymbolsScaled(hz chan float64, sampleRate int, scalingCoeff float64) (chan float32, error) {
+func newBasebandRX(sampleRate int) (*basebandRX, error) {
+	return newBasebandRXScaled(sampleRate, rxScalingCoeffHz)
+}
+
+// newBasebandRXScaled is newBasebandRX with the matched-filter scaling
+// exposed, so tests can sweep it.
+func newBasebandRXScaled(sampleRate int, scalingCoeff float64) (*basebandRX, error) {
 	interp, decim, err := basebandResampleRatio(sampleRate)
 	if err != nil {
 		return nil, err
 	}
-	src := hz
+	rx := &basebandRX{matched: NewSampleToSymbol(rrcTaps5, scalingCoeff)}
 	if interp != decim {
-		rs := NewRationalResampler(hz, interp, decim)
-		src = rs.Source()
+		rx.resampler = NewRationalResampler(interp, decim)
 	}
-	s2s := NewSampleToSymbol(src, rrcTaps5, scalingCoeff)
-	return s2s.Source(), nil
+	return rx, nil
+}
+
+// Process returns the symbols for a block of baseband. They are overwritten by
+// the next call.
+func (rx *basebandRX) Process(hz []float64) []float32 {
+	if rx.resampler != nil {
+		hz = rx.resampler.Process(hz)
+	}
+	return rx.matched.Process(hz)
 }
 
 // basebandResampleRatio returns interp/decim such that
@@ -120,7 +132,7 @@ type FrameSink = func(typ uint16, softBits []m17.SoftBit)
 // The sink is called from a goroutine of the receiver's own, one frame at a
 // time. Close waits for the last call to return.
 type BasebandReceiver struct {
-	in        chan float64
+	in        *rxQueue[float64]
 	done      chan struct{}
 	flush     int
 	closeOnce sync.Once
@@ -135,13 +147,12 @@ func NewBasebandReceiver(sampleRate int, sink FrameSink) (*BasebandReceiver, err
 	if sink == nil {
 		return nil, errors.New("nil frame sink")
 	}
-	in := make(chan float64, sampleRate/10)
-	symbols, err := basebandRXSymbols(in, sampleRate)
+	rx, err := newBasebandRX(sampleRate)
 	if err != nil {
 		return nil, err
 	}
 	r := &BasebandReceiver{
-		in:   in,
+		in:   newRXQueue[float64]("Baseband", sampleRate, 100*time.Millisecond),
 		done: make(chan struct{}),
 		// Enough silence to push the last real samples through the
 		// resampler and the RRC filter: 20 ms, about 100 symbols.
@@ -149,7 +160,9 @@ func NewBasebandReceiver(sampleRate int, sink FrameSink) (*BasebandReceiver, err
 	}
 	go func() {
 		defer close(r.done)
-		processSymbolStream(symbols, sink, basebandSPS)
+		search := newSymbolSearch(sink, basebandSPS)
+		r.in.run(func(hz []float64) { search.Process(rx.Process(hz)) })
+		search.Flush()
 	}()
 	return r, nil
 }
@@ -157,16 +170,16 @@ func NewBasebandReceiver(sampleRate int, sink FrameSink) (*BasebandReceiver, err
 // Write feeds samples, in Hz, to the receiver. It blocks while the receiver
 // catches up. It must not be called after Close.
 func (r *BasebandReceiver) Write(samples []float64) {
-	for _, s := range samples {
-		r.in <- s
-	}
+	r.in.put(samples)
 }
 
 // WriteFloat32 is Write for float32 samples.
 func (r *BasebandReceiver) WriteFloat32(samples []float32) {
-	for _, s := range samples {
-		r.in <- float64(s)
+	block := make([]float64, len(samples))
+	for i, s := range samples {
+		block[i] = float64(s)
 	}
+	r.in.put(block)
 }
 
 // Close ends the input. The receiver runs on over silence until every sample
@@ -174,10 +187,8 @@ func (r *BasebandReceiver) WriteFloat32(samples []float32) {
 // the last frame has been delivered.
 func (r *BasebandReceiver) Close() {
 	r.closeOnce.Do(func() {
-		for range r.flush {
-			r.in <- 0
-		}
-		close(r.in)
+		r.in.put(make([]float64, r.flush))
+		r.in.close()
 	})
 	<-r.done
 }

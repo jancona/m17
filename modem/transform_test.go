@@ -8,7 +8,6 @@ import (
 
 func TestDCFilter(t *testing.T) {
 	type newparams struct {
-		sink     chan float64
 		averageN int
 	}
 	tests := []struct {
@@ -19,7 +18,6 @@ func TestDCFilter(t *testing.T) {
 	}{
 		{"simple",
 			newparams{
-				make(chan float64),
 				2,
 			},
 			[]float64{1, -1, 0, 0, -1, 1, 0, 1, -1, 0},
@@ -28,7 +26,6 @@ func TestDCFilter(t *testing.T) {
 		},
 		{"offset",
 			newparams{
-				make(chan float64),
 				3,
 			},
 			[]float64{20, 0, 10, 10, 0, 20, 10, 20, 0, 10},
@@ -37,7 +34,6 @@ func TestDCFilter(t *testing.T) {
 		},
 		{"empty",
 			newparams{
-				make(chan float64),
 				1,
 			},
 			[]float64{},
@@ -46,21 +42,12 @@ func TestDCFilter(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f, err := NewDCFilter(tt.newparams.sink, tt.newparams.averageN)
+			f, err := NewDCFilter(tt.newparams.averageN)
 			if err != nil {
 				t.Error(err)
 				t.FailNow()
 			}
-			go func() {
-				for _, i := range tt.in {
-					tt.newparams.sink <- i
-				}
-				close(tt.newparams.sink)
-			}()
-			got := []float64{}
-			for r := range f.Source() {
-				got = append(got, r)
-			}
+			got := append([]float64{}, f.Process(tt.in)...)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("DCFilter got %v, want %v", got, tt.want)
 			}
@@ -70,7 +57,6 @@ func TestDCFilter(t *testing.T) {
 
 func TestSampleToSymbol(t *testing.T) {
 	type newparams struct {
-		sink         chan float64
 		rrcTaps      []float64
 		scalingCoeff float64
 	}
@@ -83,7 +69,6 @@ func TestSampleToSymbol(t *testing.T) {
 	}{
 		{"simple",
 			newparams{
-				make(chan float64),
 				rrcTaps5,
 				RXSymbolScalingCoeff,
 			},
@@ -110,25 +95,9 @@ func TestSampleToSymbol(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f := NewSampleToSymbol(tt.newparams.sink, tt.newparams.rrcTaps, tt.newparams.scalingCoeff)
-			go func() {
-				for _, i := range tt.warmup {
-					tt.newparams.sink <- i
-				}
-				for _, i := range tt.in {
-					tt.newparams.sink <- i
-				}
-				close(tt.newparams.sink)
-			}()
-			got := []float32{}
-			// discard results from warmup
-			for range len(tt.warmup) {
-				<-f.Source()
-			}
-
-			for r := range f.Source() {
-				got = append(got, r)
-			}
+			f := NewSampleToSymbol(tt.newparams.rrcTaps, tt.newparams.scalingCoeff)
+			f.Process(tt.warmup) // discard results from warmup
+			got := f.Process(tt.in)
 			if len(got) != len(tt.want) {
 				t.Errorf("SampleToSymbol len(got): %d, len(tt.want): %d", len(got), len(tt.want))
 				t.FailNow()
@@ -143,7 +112,6 @@ func TestSampleToSymbol(t *testing.T) {
 }
 func TestDownsampler(t *testing.T) {
 	type newparams struct {
-		sink   chan int8
 		factor int
 		offset int
 	}
@@ -155,7 +123,6 @@ func TestDownsampler(t *testing.T) {
 	}{
 		{"simple",
 			newparams{
-				make(chan int8),
 				4,
 				0,
 			},
@@ -164,7 +131,6 @@ func TestDownsampler(t *testing.T) {
 		},
 		{"offset",
 			newparams{
-				make(chan int8),
 				4,
 				3,
 			},
@@ -174,21 +140,12 @@ func TestDownsampler(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			f, err := NewDownsampler(tt.newparams.sink, tt.newparams.factor, tt.newparams.offset)
+			f, err := NewDownsampler[int8](tt.newparams.factor, tt.newparams.offset)
 			if err != nil {
 				t.Error(err)
 				t.FailNow()
 			}
-			go func() {
-				for _, i := range tt.in {
-					tt.newparams.sink <- i
-				}
-				close(tt.newparams.sink)
-			}()
-			got := []int8{}
-			for r := range f.Source() {
-				got = append(got, r)
-			}
+			got := append([]int8{}, f.Process(tt.in)...)
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("Downsampler got %v, want %v", got, tt.want)
 			}

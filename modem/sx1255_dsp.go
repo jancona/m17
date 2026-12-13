@@ -12,26 +12,26 @@ import (
 // ComplexDCRemoval removes DC offset from a complex IQ stream using an
 // exponential moving average high-pass filter applied independently to I and Q.
 type ComplexDCRemoval struct {
-	Transform[complex128, complex128]
 	avgI  float64
 	avgQ  float64
 	alpha float64 // smoothing factor, e.g. 0.9999
+	out   []complex128
 }
 
-func NewComplexDCRemoval(sink chan complex128, alpha float64) ComplexDCRemoval {
-	ret := ComplexDCRemoval{
-		alpha: alpha,
+func NewComplexDCRemoval(alpha float64) *ComplexDCRemoval {
+	return &ComplexDCRemoval{alpha: alpha}
+}
+
+func (f *ComplexDCRemoval) Process(samples []complex128) []complex128 {
+	f.out = f.out[:0]
+	for _, sample := range samples {
+		i := real(sample)
+		q := imag(sample)
+		f.avgI = f.alpha*f.avgI + (1-f.alpha)*i
+		f.avgQ = f.alpha*f.avgQ + (1-f.alpha)*q
+		f.out = append(f.out, complex(i-f.avgI, q-f.avgQ))
 	}
-	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
-	return ret
-}
-
-func (f *ComplexDCRemoval) process(sample complex128) []complex128 {
-	i := real(sample)
-	q := imag(sample)
-	f.avgI = f.alpha*f.avgI + (1-f.alpha)*i
-	f.avgQ = f.alpha*f.avgQ + (1-f.alpha)*q
-	return []complex128{complex(i-f.avgI, q-f.avgQ)}
+	return f.out
 }
 
 // --- FM Demodulator ---
@@ -40,30 +40,32 @@ func (f *ComplexDCRemoval) process(sample complex128) []complex128 {
 // using the conjugate-multiply-and-arg method.
 // Output is in radians per sample.
 type FMDemodulator struct {
-	Transform[complex128, float64]
 	prev complex128
+	out  []float64
 }
 
-func NewFMDemodulator(sink chan complex128) FMDemodulator {
-	ret := FMDemodulator{
+func NewFMDemodulator() *FMDemodulator {
+	return &FMDemodulator{
 		prev: complex(1, 0), // initialize to avoid zero-divide on first sample
 	}
-	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
-	return ret
 }
 
-func (f *FMDemodulator) process(sample complex128) []float64 {
-	// Conjugate multiply: sample * conj(prev)
-	// The angle of the result is the instantaneous phase difference
-	product := sample * cmplx.Conj(f.prev)
-	f.prev = sample
-	return []float64{cmplx.Phase(product)}
+func (f *FMDemodulator) Process(samples []complex128) []float64 {
+	f.out = f.out[:0]
+	for _, sample := range samples {
+		// Conjugate multiply: sample * conj(prev)
+		// The angle of the result is the instantaneous phase difference
+		product := sample * cmplx.Conj(f.prev)
+		f.prev = sample
+		f.out = append(f.out, cmplx.Phase(product))
+	}
+	return f.out
 }
 
 // --- FM Demodulator with carrier-triggered AFC ---
 
 // FMDemodAFC demodulates FM like FMDemodulator and removes the carrier's
-// frequency offset (software AFC; see sx1255RXPipelineTuned for why it is
+// frequency offset (software AFC; see newSX1255RXTuned for why it is
 // needed). The offset is the mean of the demodulated signal. It restarts
 // whenever a carrier arrives, detected as the short-term IQ power jumping to
 // more than carrierRiseSX1255 times its recent average, and then builds up
@@ -88,7 +90,6 @@ func (f *FMDemodulator) process(sample complex128) []float64 {
 // transmissions (about 5% bit errors on one), while long overs recovered
 // after their first frames.
 type FMDemodAFC struct {
-	Transform[complex128, float64]
 	prev         complex128
 	fast, slow   float64 // short- and long-term IQ power
 	before       float64 // long-term power just before the carrier arrived
@@ -97,6 +98,7 @@ type FMDemodAFC struct {
 	offset       float64
 	n, avgCnt    int
 	fastN, slowN float64
+	out          []float64
 }
 
 const (
@@ -112,17 +114,23 @@ const (
 // NewFMDemodAFC returns the stage. fastN and slowN are the power averaging
 // lengths in samples (about 1 ms and 100 ms suit M17); avgCnt < 2 turns the
 // AFC off.
-func NewFMDemodAFC(sink chan complex128, avgCnt int, fastN, slowN float64) *FMDemodAFC {
-	f := &FMDemodAFC{prev: complex(1, 0), avgCnt: avgCnt, fastN: fastN, slowN: slowN}
-	f.Transform = NewTransform(sink, f.process, stageBuffer)
-	return f
+func NewFMDemodAFC(avgCnt int, fastN, slowN float64) *FMDemodAFC {
+	return &FMDemodAFC{prev: complex(1, 0), avgCnt: avgCnt, fastN: fastN, slowN: slowN}
 }
 
-func (f *FMDemodAFC) process(sample complex128) []float64 {
+func (f *FMDemodAFC) Process(samples []complex128) []float64 {
+	f.out = f.out[:0]
+	for _, sample := range samples {
+		f.out = append(f.out, f.process(sample))
+	}
+	return f.out
+}
+
+func (f *FMDemodAFC) process(sample complex128) float64 {
 	d := cmplx.Phase(sample * cmplx.Conj(f.prev))
 	f.prev = sample
 	if f.avgCnt < 2 {
-		return []float64{d}
+		return d
 	}
 	p := real(sample)*real(sample) + imag(sample)*imag(sample)
 	f.fast += (p - f.fast) / f.fastN
@@ -141,7 +149,7 @@ func (f *FMDemodAFC) process(sample complex128) []float64 {
 	}
 	f.n++
 	f.offset += (d - f.offset) / float64(min(f.n, f.avgCnt))
-	return []float64{d - f.offset}
+	return d - f.offset
 }
 
 // --- Polyphase Decimating FIR Filter ---
@@ -158,18 +166,18 @@ func (f *FMDemodAFC) process(sample complex128) []float64 {
 // All M input samples contribute to the output through their respective
 // phase subfilters, providing proper anti-alias filtering before decimation.
 type PolyphaseDecimator struct {
-	Transform[complex128, complex128]
 	decimFactor int
 	phases      [][]float64  // phases[phase][tap] — M subfilters
 	buffer      []complex128 // circular delay line, length = numTaps (full prototype length)
 	bufIdx      int          // write position in circular buffer
 	count       int          // input sample counter
+	out         []complex128
 }
 
 // NewPolyphaseDecimator creates a polyphase decimating FIR filter.
 // taps is the full prototype lowpass FIR filter (length should be a multiple of decimFactor).
 // decimFactor is the decimation ratio.
-func NewPolyphaseDecimator(sink chan complex128, taps []float64, decimFactor int) PolyphaseDecimator {
+func NewPolyphaseDecimator(taps []float64, decimFactor int) *PolyphaseDecimator {
 	// Pad taps to a multiple of decimFactor
 	padded := taps
 	if len(padded)%decimFactor != 0 {
@@ -187,18 +195,25 @@ func NewPolyphaseDecimator(sink chan complex128, taps []float64, decimFactor int
 		}
 	}
 
-	ret := PolyphaseDecimator{
+	return &PolyphaseDecimator{
 		decimFactor: decimFactor,
 		phases:      phases,
 		// Full-length buffer holds all recent input samples so that every
 		// sample contributes to the output through the correct phase subfilter.
 		buffer: make([]complex128, len(padded)),
 	}
-	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
-	return ret
 }
 
-func (f *PolyphaseDecimator) process(sample complex128) []complex128 {
+func (f *PolyphaseDecimator) Process(samples []complex128) []complex128 {
+	f.out = f.out[:0]
+	for _, sample := range samples {
+		f.process(sample)
+	}
+	return f.out
+}
+
+// process takes one sample and appends any output to f.out.
+func (f *PolyphaseDecimator) process(sample complex128) {
 	// Store EVERY input sample into the full-length circular buffer.
 	f.buffer[f.bufIdx] = sample
 	f.bufIdx = (f.bufIdx + 1) % len(f.buffer)
@@ -206,7 +221,7 @@ func (f *PolyphaseDecimator) process(sample complex128) []complex128 {
 
 	// Produce output only on every M-th input sample (end of each block).
 	if f.count%f.decimFactor != 0 {
-		return nil
+		return
 	}
 
 	// Compute the polyphase output.
@@ -240,7 +255,7 @@ func (f *PolyphaseDecimator) process(sample complex128) []complex128 {
 		}
 	}
 
-	return []complex128{acc}
+	f.out = append(f.out, acc)
 }
 
 // --- Rational Resampler ---
@@ -249,19 +264,19 @@ func (f *PolyphaseDecimator) process(sample complex128) []complex128 {
 // Output rate = input rate * interpFactor / decimFactor.
 // The prototype lowpass filter runs at interpFactor × the input rate.
 type RationalResampler struct {
-	Transform[float64, float64]
 	interpFactor int
 	decimFactor  int
 	phases       [][]float64 // polyphase decomposition: phases[phase][tap]
 	buffer       []float64   // circular delay line
 	bufIdx       int
 	outPhase     int // current output phase counter
+	out          []float64
 }
 
 // NewRationalResampler creates a rational resampler.
 // interpFactor/decimFactor is the rate change ratio.
 // For 12500 → 24000 Hz, use interp=48, decim=25.
-func NewRationalResampler(sink chan float64, interpFactor, decimFactor int) RationalResampler {
+func NewRationalResampler(interpFactor, decimFactor int) *RationalResampler {
 	// Design the prototype lowpass filter
 	// Cutoff at the lower of the two Nyquist rates, normalized to the upsampled rate
 	// cutoff = min(1/interp, 1/decim) in normalized frequency
@@ -282,17 +297,24 @@ func NewRationalResampler(sink chan float64, interpFactor, decimFactor int) Rati
 		}
 	}
 
-	ret := RationalResampler{
+	return &RationalResampler{
 		interpFactor: interpFactor,
 		decimFactor:  decimFactor,
 		phases:       phases,
 		buffer:       make([]float64, tapsPerPhase),
 	}
-	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
-	return ret
 }
 
-func (r *RationalResampler) process(sample float64) []float64 {
+func (r *RationalResampler) Process(samples []float64) []float64 {
+	r.out = r.out[:0]
+	for _, sample := range samples {
+		r.process(sample)
+	}
+	return r.out
+}
+
+// process takes one sample and appends any output to r.out.
+func (r *RationalResampler) process(sample float64) {
 	// Insert new input sample into circular buffer
 	r.buffer[r.bufIdx] = sample
 	r.bufIdx = (r.bufIdx + 1) % len(r.buffer)
@@ -303,7 +325,6 @@ func (r *RationalResampler) process(sample float64) []float64 {
 	// outPhase tracks our position in the polyphase filter bank (0..interpFactor-1).
 	// For each input sample, produce all outputs whose phase index < interpFactor,
 	// then subtract interpFactor to signal we need the next input.
-	var outputs []float64
 	for r.outPhase < r.interpFactor {
 		phase := r.outPhase
 		var acc float64
@@ -315,12 +336,10 @@ func (r *RationalResampler) process(sample float64) []float64 {
 			}
 			acc += r.buffer[idx] * r.phases[phase][t]
 		}
-		outputs = append(outputs, acc)
+		r.out = append(r.out, acc)
 		r.outPhase += r.decimFactor
 	}
 	r.outPhase -= r.interpFactor
-
-	return outputs
 }
 
 // --- FIR Filter Design ---
@@ -366,39 +385,41 @@ func designLowpassFIR(numTaps int, cutoffNorm float64, interpFactor int) []float
 // a simple form of symbol clock recovery: the RRC-filtered symbol peak has
 // the largest magnitude, so picking max-abs approximates optimal timing.
 type MaxAbsDecimator struct {
-	Transform[float32, float32]
 	factor int
 	buf    []float32
 	count  int
+	out    []float32
 }
 
-func NewMaxAbsDecimator(sink chan float32, factor int) MaxAbsDecimator {
-	ret := MaxAbsDecimator{
+func NewMaxAbsDecimator(factor int) *MaxAbsDecimator {
+	return &MaxAbsDecimator{
 		factor: factor,
 		buf:    make([]float32, factor),
 	}
-	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
-	return ret
 }
 
-func (d *MaxAbsDecimator) process(sample float32) []float32 {
-	d.buf[d.count] = sample
-	d.count++
-	if d.count < d.factor {
-		return nil
-	}
-	d.count = 0
-
-	// Pick the sample with the largest absolute value
-	best := d.buf[0]
-	bestAbs := math.Abs(float64(best))
-	for _, s := range d.buf[1:] {
-		if a := math.Abs(float64(s)); a > bestAbs {
-			best = s
-			bestAbs = a
+func (d *MaxAbsDecimator) Process(samples []float32) []float32 {
+	d.out = d.out[:0]
+	for _, sample := range samples {
+		d.buf[d.count] = sample
+		d.count++
+		if d.count < d.factor {
+			continue
 		}
+		d.count = 0
+
+		// Pick the sample with the largest absolute value
+		best := d.buf[0]
+		bestAbs := math.Abs(float64(best))
+		for _, s := range d.buf[1:] {
+			if a := math.Abs(float64(s)); a > bestAbs {
+				best = s
+				bestAbs = a
+			}
+		}
+		d.out = append(d.out, best)
 	}
-	return []float32{best}
+	return d.out
 }
 
 // designChannelFilter designs a lowpass FIR suitable for extracting a
@@ -416,8 +437,7 @@ func designChannelFilter(channelBWHz, sampleRate float64, numTaps int) []float64
 // ==========================================================================
 // Batch TX DSP blocks
 //
-// Unlike the RX pipeline which uses channel-connected streaming Transforms,
-// the TX pipeline processes symbols in batches (one frame at a time).
+// The TX pipeline processes symbols in batches (one frame at a time).
 // State persists across calls for waveform continuity between frames.
 // ==========================================================================
 

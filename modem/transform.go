@@ -162,141 +162,88 @@ type Number interface {
 	~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr | ~float32 | ~float64
 }
 
-// stageBuffer is how many samples can wait between one receive stage and the
-// next. With unbuffered channels every sample costs a switch between
-// goroutines, which took more CPU than the DSP. A stage never waits for the
-// buffer to fill, so this adds no delay while the receiver keeps up.
-const stageBuffer = 64
-
-// Generic transformation
-type Transform[I any, O any] struct {
-	sink      chan I
-	source    chan O
-	transform func(I) []O
-}
-
-func NewTransform[I any, O any](sink chan I, transform func(I) []O, sourceSize int) Transform[I, O] {
-	ret := Transform[I, O]{
-		sink:      sink,
-		source:    make(chan O, sourceSize),
-		transform: transform,
-	}
-	go ret.handle()
-	return ret
-}
-
-func (t *Transform[I, O]) Source() chan O {
-	return t.source
-}
-
-func (t *Transform[I, O]) handle() {
-	for {
-		sample, ok := <-t.sink
-		if !ok {
-			break
-		}
-		for _, s := range t.transform(sample) {
-			t.source <- s
-		}
-	}
-	close(t.source)
-}
+// The receive stages below and in sx1255_dsp.go each turn a block of samples
+// into a block of output, carrying their state over from one call to the next,
+// so how a signal is divided into blocks doesn't affect the result. The slice
+// Process returns belongs to the stage and is overwritten by the next call.
 
 // Filter DC from int8 samples by subtracting a moving average
 type DCFilter struct {
-	Transform[float64, float64]
 	averageCnt float64
 	movingAvg  float64
+	out        []float64
 }
 
-func NewDCFilter(sink chan float64, averageCnt int) (DCFilter, error) {
-	ret := DCFilter{
-		averageCnt: float64(averageCnt),
-	}
+func NewDCFilter(averageCnt int) (*DCFilter, error) {
 	if averageCnt < 1 {
-		return ret, fmt.Errorf("averageCnt must be greater than zero")
+		return nil, fmt.Errorf("averageCnt must be greater than zero")
 	}
-	ret.Transform = NewTransform(sink, ret.dcFilter, stageBuffer)
-	return ret, nil
+	return &DCFilter{averageCnt: float64(averageCnt)}, nil
 }
-func (t *DCFilter) dcFilter(sample float64) []float64 {
-	ret := float64(sample) - t.movingAvg
-	t.movingAvg = (t.movingAvg*float64(t.averageCnt-1) + float64(sample)) / t.averageCnt
-	// log.Printf("[DEBUG] movingAvg: %d, sample: %d, ret: %d", t.movingAvg, sample, sample-int8(t.movingAvg))
-	return []float64{ret}
+
+func (t *DCFilter) Process(samples []float64) []float64 {
+	t.out = t.out[:0]
+	for _, sample := range samples {
+		t.out = append(t.out, sample-t.movingAvg)
+		t.movingAvg = (t.movingAvg*(t.averageCnt-1) + sample) / t.averageCnt
+	}
+	return t.out
 }
 
 // scale samples by a factor
 type Scaler[T Number] struct {
-	Transform[T, T]
 	factor T
+	out    []T
 }
 
-func NewScaler[T Number](sink chan T, factor T) Scaler[T] {
-	ret := Scaler[T]{
-		factor: factor,
+func NewScaler[T Number](factor T) *Scaler[T] {
+	return &Scaler[T]{factor: factor}
+}
+
+func (t *Scaler[T]) Process(samples []T) []T {
+	t.out = t.out[:0]
+	for _, sample := range samples {
+		t.out = append(t.out, sample*t.factor)
 	}
-	ret.Transform = NewTransform(sink, ret.scale, stageBuffer)
-	return ret
-}
-func (t *Scaler[T]) scale(sample T) []T {
-	return []T{sample * t.factor}
+	return t.out
 }
 
-// scale samples by a factor
-type Converter[T Number, U Number] struct {
-	Transform[T, U]
-}
-
-func NewConverter[T Number, U Number](sink chan T) Converter[T, U] {
-	ret := Converter[T, U]{}
-	ret.Transform = NewTransform(sink, ret.convert, stageBuffer)
-	return ret
-}
-func (t *Converter[T, U]) convert(sample T) []U {
-	return []U{U(sample)}
-}
-
-// Transform int8 samples to float32 symbols by RRC filtering them
+// Transform samples to float32 symbols by RRC filtering them
 type SampleToSymbol struct { // Make this generic in the future?
-	Transform[float64, float32]
-	fltBuff      *ring.Ring //length of this has to match RRC filter's length
+	delay        []float64 // circular delay line, length = len(rrcTaps)
+	delayIdx     int       // write position, which holds the oldest sample
 	rrcTaps      []float64
 	scalingCoeff float64
+	out          []float32
 }
 
-func NewSampleToSymbol(sink chan float64, rrcTaps []float64, scalingCoeff float64) SampleToSymbol {
-	ret := SampleToSymbol{
-		fltBuff:      ring.New(len(rrcTaps)),
+func NewSampleToSymbol(rrcTaps []float64, scalingCoeff float64) *SampleToSymbol {
+	return &SampleToSymbol{
+		delay:        make([]float64, len(rrcTaps)),
 		rrcTaps:      rrcTaps,
 		scalingCoeff: scalingCoeff,
 	}
-	for range rrcTaps {
-		ret.fltBuff.Value = float64(0)
-		ret.fltBuff = ret.fltBuff.Next()
+}
+
+func (t *SampleToSymbol) Process(samples []float64) []float32 {
+	t.out = t.out[:0]
+	for _, sample := range samples {
+		t.delay[t.delayIdx] = sample
+		t.delayIdx = (t.delayIdx + 1) % len(t.delay)
+
+		var symbol float64
+		idx := t.delayIdx
+		for _, tap := range t.rrcTaps {
+			symbol += tap * t.delay[idx]
+			idx++
+			if idx == len(t.delay) {
+				idx = 0
+			}
+		}
+		symbol *= t.scalingCoeff
+		t.out = append(t.out, float32(symbol))
 	}
-	ret.Transform = NewTransform(sink, ret.transform, stageBuffer)
-	return ret
-}
-
-func (t *SampleToSymbol) Source() chan float32 {
-	return t.source
-}
-
-func (t *SampleToSymbol) transform(sample float64) []float32 {
-	var symbol float64
-	t.fltBuff.Value = sample
-	t.fltBuff = t.fltBuff.Next()
-
-	i := 0
-	t.fltBuff.Do(func(p any) {
-		f := p.(float64)
-		symbol += t.rrcTaps[i] * f
-		// log.Printf("[DEBUG] i: %d, f: %f, symbol: %f", i, f, symbol)
-		i++
-	})
-	symbol *= t.scalingCoeff
-	return []float32{float32(symbol)}
+	return t.out
 }
 
 // Transform float32 symbols to int8 samples
@@ -352,74 +299,70 @@ func (t *SymbolToSample) Transform(symbols []m17.Symbol) []byte {
 
 // Downsample a stream by returning one out of each N values
 type Downsampler[T any] struct {
-	Transform[T, T]
 	factor int
 	offset int
 	count  int
+	out    []T
 }
 
-func NewDownsampler[T any](sink chan T, factor int, offset int) (Downsampler[T], error) {
-	ret := Downsampler[T]{
-		factor: factor,
-		offset: offset,
-	}
+func NewDownsampler[T any](factor int, offset int) (*Downsampler[T], error) {
 	if offset < 0 || offset >= factor {
-		return ret, fmt.Errorf("offset must be between 0 and %d", factor)
+		return nil, fmt.Errorf("offset must be between 0 and %d", factor)
 	}
-	ret.Transform = NewTransform(sink, ret.downsample, stageBuffer)
-	return ret, nil
+	return &Downsampler[T]{factor: factor, offset: offset}, nil
 }
 
-func (t *Downsampler[T]) downsample(sample T) []T {
-	ret := []T{}
-	if t.count%t.factor == t.offset {
-		ret = []T{sample}
-		t.count = t.offset
+func (t *Downsampler[T]) Process(samples []T) []T {
+	t.out = t.out[:0]
+	for _, sample := range samples {
+		if t.count%t.factor == t.offset {
+			t.out = append(t.out, sample)
+			t.count = t.offset
+		}
+		t.count++
 	}
-	t.count++
-	return ret
+	return t.out
 }
 
 // IIRFilter represents a simple first-order IIR filter
 type IIRFilter struct {
-	Transform[float64, float64]
-	b []float64
-	a []float64
-	x []float64
-	y []float64
+	b   []float64
+	a   []float64
+	x   []float64
+	y   []float64
+	out []float64
 }
 
 // NewIIRFilter initializes and returns a new IIR filter
-func NewIIRFilter(sink chan float64, b, a []float64) (IIRFilter, error) {
-	ret := IIRFilter{
+func NewIIRFilter(b, a []float64) *IIRFilter {
+	return &IIRFilter{
 		b: b,
 		a: a,
 		x: make([]float64, len(b)),
 		y: make([]float64, len(a)),
 	}
-	ret.Transform = NewTransform(sink, ret.process, stageBuffer)
-	return ret, nil
-}
-func (t *IIRFilter) Source() chan float64 {
-	return t.source
 }
 
-// process processes a single sample through the filter
-func (f *IIRFilter) process(xn float64) []float64 {
-	// Shift previous samples
-	copy(f.x[1:], f.x[:len(f.x)-1])
-	copy(f.y[1:], f.y[:len(f.y)-1])
+// Process runs samples through the filter
+func (f *IIRFilter) Process(samples []float64) []float64 {
+	f.out = f.out[:0]
+	for _, xn := range samples {
+		// Shift previous samples
+		copy(f.x[1:], f.x[:len(f.x)-1])
+		copy(f.y[1:], f.y[:len(f.y)-1])
 
-	// Insert current input
-	f.x[0] = xn
+		// Insert current input
+		f.x[0] = xn
 
-	// Compute output
-	yn := f.b[0]*f.x[0] + f.b[1]*f.x[1] - f.a[1]*f.y[1]
+		// Compute output
+		yn := f.b[0]*f.x[0] + f.b[1]*f.x[1] - f.a[1]*f.y[1]
 
-	// Store output
-	f.y[0] = yn
+		// Store output
+		f.y[0] = yn
 
-	return []float64{yn}
+		f.out = append(f.out, yn)
+	}
+	return f.out
 }
 
 // func main() {

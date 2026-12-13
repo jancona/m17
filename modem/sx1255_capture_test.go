@@ -39,26 +39,7 @@ func TestSX1255Capture(t *testing.T) {
 	t.Logf("capture: %s, %d frames = %.2f s at %d Sa/s",
 		path, nFrames, float64(nFrames)/float64(sampleRateSX1255), sampleRateSX1255)
 
-	// Drive the real pipeline. Feeding and draining must be concurrent: the
-	// stages are connected by unbuffered channels.
-	iqSamples := make(chan complex128, sampleRateSX1255/2)
-	symbols := sx1255RXPipeline(iqSamples)
-
-	go func() {
-		defer close(iqSamples)
-		for i := range nFrames {
-			off := i * bytesPerFrame
-			iS := int32(binary.LittleEndian.Uint32(raw[off : off+4]))
-			qS := int32(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
-			// Same normalisation captureLoop applies.
-			iqSamples <- complex(float64(iS)/2147483648.0, float64(qS)/2147483648.0)
-		}
-	}()
-
-	var syms []m17.Symbol
-	for s := range symbols {
-		syms = append(syms, m17.Symbol(s))
-	}
+	syms := receiveSX1255(newSX1255RX(), captureIQ(raw, 1))
 	if len(syms) == 0 {
 		t.Fatal("pipeline produced no symbols")
 	}
@@ -121,7 +102,7 @@ func TestSX1255Capture(t *testing.T) {
 	need := 2*(m17.SymbolsPerFrame*sps) + 16*sps
 	hist := map[uint16]int{}
 	var best float32 = math.MaxFloat32
-	// Advance one sample at a time, as processSymbolStream does: the symbol
+	// Advance one sample at a time, as symbolSearch does: the symbol
 	// phase is unknown, and stepping by sps would only ever test phase 0.
 	for off := 0; off+need < len(syms); off++ {
 		dist, typ, _ := syncDistance(syms, off, sps)
@@ -183,20 +164,7 @@ func TestSX1255CaptureSweep(t *testing.T) {
 	const sps = 5
 
 	runGain := func(dcAvgCnt int, coeff, gain float64) (int, float32) {
-		iq := make(chan complex128, sampleRateSX1255/2)
-		out := sx1255RXPipelineTuned(iq, dcAvgCnt, coeff)
-		go func() {
-			defer close(iq)
-			for off := 0; off+8 <= len(raw); off += 8 {
-				iS := int32(binary.LittleEndian.Uint32(raw[off : off+4]))
-				qS := int32(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
-				iq <- complex(float64(iS)/2147483648.0*gain, float64(qS)/2147483648.0*gain)
-			}
-		}()
-		var syms []m17.Symbol
-		for s := range out {
-			syms = append(syms, m17.Symbol(s))
-		}
+		syms := receiveSX1255(newSX1255RXTuned(dcAvgCnt, coeff), captureIQ(raw, gain))
 		if skip := 24000 / 2; len(syms) > skip*2 {
 			syms = syms[skip:]
 		}
@@ -270,24 +238,9 @@ func TestSX1255CaptureDecode(t *testing.T) {
 		func(lsf m17.LSF, payload []byte, ber float64) error { return nil },
 	)
 
-	iq := make(chan complex128, sampleRateSX1255/2)
-	symbols := sx1255RXPipeline(iq)
-	go func() {
-		defer close(iq)
-		for off := 0; off+8 <= len(raw); off += 8 {
-			iS := int32(binary.LittleEndian.Uint32(raw[off : off+4]))
-			qS := int32(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
-			iq <- complex(float64(iS)/2147483648.0, float64(qS)/2147483648.0)
-		}
-	}()
-
-	// processSymbolStream blocks forever waiting to refill its buffer, so drive
-	// the sync search here rather than reusing it.
+	// Drive the sync search here, as symbolSearch does, rather than through it.
 	const sps = 5
-	var syms []m17.Symbol
-	for s := range symbols {
-		syms = append(syms, m17.Symbol(s))
-	}
+	syms := receiveSX1255(newSX1255RX(), captureIQ(raw, 1))
 	need := 2*(m17.SymbolsPerFrame*sps) + 16*sps
 	for off := 0; off+need < len(syms); {
 		dist, typ, dc := syncDistance(syms, off, sps)
@@ -308,12 +261,24 @@ func TestSX1255CaptureDecode(t *testing.T) {
 		dur, dur/0.04)
 }
 
+// captureIQ converts a raw capture to IQ as ProcessRaw does, times gain.
+func captureIQ(raw []byte, gain float64) []complex128 {
+	iq := make([]complex128, len(raw)/bytesPerIQSX1255)
+	for n := range iq {
+		off := n * bytesPerIQSX1255
+		i := int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		q := int32(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		iq[n] = complex(float64(i)/2147483648.0*gain, float64(q)/2147483648.0*gain)
+	}
+	return iq
+}
+
 // scanSyncs runs the production sync detector across a symbol stream and
 // returns how many syncs pass their threshold, plus the best distance seen.
 func scanSyncs(syms []m17.Symbol, sps int) (accepted int, best float32) {
 	best = math.MaxFloat32
 	need := 2*(m17.SymbolsPerFrame*sps) + 16*sps
-	// One sample at a time, matching processSymbolStream: stepping by sps would
+	// One sample at a time, matching symbolSearch: stepping by sps would
 	// only ever sample symbol phase 0 and miss every other alignment.
 	for off := 0; off+need < len(syms); off++ {
 		dist, typ, _ := syncDistance(syms, off, sps)

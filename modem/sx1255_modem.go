@@ -105,7 +105,7 @@ type SX1255 struct {
 	captDev   *alsa.Device
 
 	playDev   *alsa.Device
-	rxSymbols chan float32
+	rxSamples *rxQueue[byte] // raw IQ, as read from ALSA
 	frameSink func(typ uint16, softBits []m17.SoftBit)
 
 	// TX state (full-duplex: RX never stops)
@@ -175,7 +175,7 @@ func NewSX1255(
 	m := &SX1255{
 		txState:      txIdleSX1255,
 		duplex:       duplex,
-		rxSymbols:    make(chan float32, 1),
+		rxSamples:    newRXQueue[byte]("SX1255", sampleRateSX1255*bytesPerIQSX1255, 500*time.Millisecond),
 		spiPath:      spiPath,
 		gpioChip:     gpioChip,
 		resetPinN:    resetPin,
@@ -337,7 +337,8 @@ func (m *SX1255) sx1255WaitPLLLock(tx bool, timeout time.Duration) bool {
 // StartDecoding registers the frame sink callback and starts the symbol processing goroutine.
 func (m *SX1255) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 	m.frameSink = sink
-	go processSymbolStream(m.rxSymbols, m.frameSink, basebandSPS)
+	rx, search := newSX1255RX(), newSymbolSearch(sink, basebandSPS)
+	go m.rxSamples.run(func(raw []byte) { search.Process(rx.ProcessRaw(raw)) })
 }
 
 // Start enables the RX path.

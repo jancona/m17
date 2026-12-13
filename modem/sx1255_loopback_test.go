@@ -129,18 +129,7 @@ func TestSX1255Loopback(t *testing.T) {
 	}
 
 	// --- receive: through the production pipeline ---
-	in := make(chan complex128, sampleRateSX1255/2)
-	out := sx1255RXPipeline(in)
-	go func() {
-		defer close(in)
-		for _, s := range iq {
-			in <- s
-		}
-	}()
-	var got []m17.Symbol
-	for s := range out {
-		got = append(got, m17.Symbol(s))
-	}
+	got := receiveSX1255(newSX1255RX(), iq)
 	if len(got) == 0 {
 		t.Fatal("pipeline produced no symbols")
 	}
@@ -186,18 +175,7 @@ func TestSX1255Loopback(t *testing.T) {
 	t.Logf("--- coefficient sweep over the reference signal ---")
 	t.Logf("%-10s %-8s %s", "coeff", "syncs", "best dist")
 	for _, c := range []float64{1.00, 1.10, 1.20, 1.24, 1.30, 1.38, 1.45, 1.54} {
-		in2 := make(chan complex128, sampleRateSX1255/2)
-		out2 := sx1255RXPipelineTuned(in2, basebandDCAvgCntSX1255, c)
-		go func() {
-			defer close(in2)
-			for _, s := range iq {
-				in2 <- s
-			}
-		}()
-		var g2 []m17.Symbol
-		for s := range out2 {
-			g2 = append(g2, m17.Symbol(s))
-		}
+		g2 := receiveSX1255(newSX1255RXTuned(basebandDCAvgCntSX1255, c), iq)
 		if skip := 24000 / 4; len(g2) > skip*2 {
 			g2 = g2[skip:]
 		}

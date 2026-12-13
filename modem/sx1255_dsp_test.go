@@ -14,22 +14,18 @@ func TestFMDemodulator_ConstantFrequency(t *testing.T) {
 	numSamples := 1000
 	phasePerSample := 2 * math.Pi * toneFreq / sampleRate
 
-	sink := make(chan complex128, numSamples)
-	demod := NewFMDemodulator(sink)
+	in := make([]complex128, 0, numSamples)
+	demod := NewFMDemodulator()
 
 	// Feed a constant-frequency complex tone
 	phase := 0.0
 	for range numSamples {
-		sink <- cmplx.Rect(1.0, phase)
+		in = append(in, cmplx.Rect(1.0, phase))
 		phase += phasePerSample
 	}
-	close(sink)
 
 	// Read outputs and check they converge to the expected phase increment
-	var outputs []float64
-	for v := range demod.Source() {
-		outputs = append(outputs, v)
-	}
+	outputs := demod.Process(in)
 
 	if len(outputs) != numSamples {
 		t.Fatalf("expected %d outputs, got %d", numSamples, len(outputs))
@@ -51,23 +47,19 @@ func TestFMDemodulator_4FSK(t *testing.T) {
 	samplesPerSymbol := 26 // ~125000/4800 ≈ 26
 	symbols := []float64{2400, -2400, 800, -800, 2400, 800, -800, -2400}
 
-	sink := make(chan complex128, len(symbols)*samplesPerSymbol+10)
-	demod := NewFMDemodulator(sink)
+	in := make([]complex128, 0, len(symbols)*samplesPerSymbol+10)
+	demod := NewFMDemodulator()
 
 	phase := 0.0
 	for _, freqDev := range symbols {
 		phaseInc := 2 * math.Pi * freqDev / sampleRate
 		for range samplesPerSymbol {
-			sink <- cmplx.Rect(1.0, phase)
+			in = append(in, cmplx.Rect(1.0, phase))
 			phase += phaseInc
 		}
 	}
-	close(sink)
 
-	var outputs []float64
-	for v := range demod.Source() {
-		outputs = append(outputs, v)
-	}
+	outputs := demod.Process(in)
 
 	// Check the middle of each symbol period
 	for i, freqDev := range symbols {
@@ -89,21 +81,17 @@ func TestComplexDCRemoval(t *testing.T) {
 	numSamples := 10000
 	dcI := 100.0
 	dcQ := -50.0
-	sink := make(chan complex128, numSamples)
+	in := make([]complex128, 0, numSamples)
 
-	dcr := NewComplexDCRemoval(sink, 0.999)
+	dcr := NewComplexDCRemoval(0.999)
 
 	for i := range numSamples {
 		// DC offset + small sinusoidal signal
 		sig := math.Sin(2 * math.Pi * float64(i) / 100.0)
-		sink <- complex(dcI+sig, dcQ+sig)
+		in = append(in, complex(dcI+sig, dcQ+sig))
 	}
-	close(sink)
 
-	var outputs []complex128
-	for v := range dcr.Source() {
-		outputs = append(outputs, v)
-	}
+	outputs := dcr.Process(in)
 
 	// After convergence, DC should be mostly removed
 	// Check the last 100 samples
@@ -134,20 +122,16 @@ func TestRationalResampler_48_25(t *testing.T) {
 	numInputSamples := int(inputRate * duration)
 	expectedOutputSamples := int(outputRate * duration)
 
-	sink := make(chan float64, numInputSamples+10)
-	rs := NewRationalResampler(sink, interpFactor, decimFactor)
+	in := make([]float64, 0, numInputSamples+10)
+	rs := NewRationalResampler(interpFactor, decimFactor)
 
 	// Generate input
 	for i := range numInputSamples {
-		sink <- math.Sin(2 * math.Pi * toneFreq * float64(i) / inputRate)
+		in = append(in, math.Sin(2*math.Pi*toneFreq*float64(i)/inputRate))
 	}
-	close(sink)
 
 	// Collect output
-	var outputs []float64
-	for v := range rs.Source() {
-		outputs = append(outputs, v)
-	}
+	outputs := rs.Process(in)
 
 	// Check output count is approximately correct (allow some tolerance for filter delay)
 	countDiff := math.Abs(float64(len(outputs)-expectedOutputSamples)) / float64(expectedOutputSamples)
@@ -219,20 +203,16 @@ func TestPolyphaseDecimator(t *testing.T) {
 	// Design channel filter: 12.5 kHz channel at 125 kSa/s
 	taps := designChannelFilter(12500, inputRate, 100)
 
-	sink := make(chan complex128, numInputSamples)
-	pd := NewPolyphaseDecimator(sink, taps, decimFactor)
+	in := make([]complex128, 0, numInputSamples)
+	pd := NewPolyphaseDecimator(taps, decimFactor)
 
 	// Generate input tone
 	for i := range numInputSamples {
 		phase := 2 * math.Pi * toneFreq * float64(i) / inputRate
-		sink <- cmplx.Rect(1.0, phase)
+		in = append(in, cmplx.Rect(1.0, phase))
 	}
-	close(sink)
 
-	var outputs []complex128
-	for v := range pd.Source() {
-		outputs = append(outputs, v)
-	}
+	outputs := pd.Process(in)
 
 	// Should get approximately numInputSamples/decimFactor outputs
 	expectedOutputs := numInputSamples / decimFactor
