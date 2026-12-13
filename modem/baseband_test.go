@@ -67,7 +67,7 @@ func atRate(t *testing.T, bb []float64, rate int) []float64 {
 	g := gcd(rate, BasebandSampleRate)
 	// Flush the resampler's delay with trailing silence.
 	in := append(append([]float64(nil), bb...), make([]float64, 200)...)
-	return NewBatchResampler(rate/g, BasebandSampleRate/g).Process(in)
+	return NewRationalResampler(rate/g, BasebandSampleRate/g).Process(in)
 }
 
 func testPacket(t *testing.T) *m17.Packet {

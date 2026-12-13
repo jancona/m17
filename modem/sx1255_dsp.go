@@ -284,14 +284,19 @@ func NewRationalResampler(interpFactor, decimFactor int) *RationalResampler {
 	tapsPerPhase := 24
 	taps := designLowpassFIR(interpFactor*tapsPerPhase, cutoffNorm, interpFactor)
 
-	// Polyphase decomposition
-	tapsPerPhase = len(taps) / interpFactor
+	return newRationalResampler(taps, interpFactor, decimFactor)
+}
+
+// newRationalResampler creates a resampler with the given prototype filter.
+func newRationalResampler(taps []float64, interpFactor, decimFactor int) *RationalResampler {
+	// Polyphase decomposition. Phases that run out of taps end with a zero.
+	tapsPerPhase := (len(taps) + interpFactor - 1) / interpFactor
 	phases := make([][]float64, interpFactor)
-	for p := range interpFactor {
+	for p := range phases {
 		phases[p] = make([]float64, tapsPerPhase)
-		for t := range tapsPerPhase {
-			phases[p][tapsPerPhase-1-t] = taps[t*interpFactor+p]
-		}
+	}
+	for i, tap := range taps {
+		phases[i%interpFactor][tapsPerPhase-1-i/interpFactor] = tap
 	}
 
 	return &RationalResampler{
@@ -302,6 +307,13 @@ func NewRationalResampler(interpFactor, decimFactor int) *RationalResampler {
 	}
 }
 
+// Reset empties the filter for a new transmission.
+func (r *RationalResampler) Reset() {
+	clear(r.samples)
+	r.outPhase = 0
+}
+
+// Process resamples samples. What it returns is valid until the next call.
 func (r *RationalResampler) Process(samples []float64) []float64 {
 	r.samples = append(r.samples, samples...)
 	r.out = r.out[:0]
@@ -450,14 +462,13 @@ func softenFilter(taps []float64, dB, hz, sampleRate float64, reach int) []float
 // samplesPerSymbol output samples per input symbol. State persists across
 // calls so that consecutive invocations produce a continuous waveform.
 //
-// Algorithm: for each symbol, insert the symbol value followed by
-// (samplesPerSymbol-1) zeros into a delay line, then convolve with
-// the RRC FIR taps to produce each output sample.
+// Upsampling puts samplesPerSymbol-1 zeros between symbols. A polyphase filter
+// skips them, which leaves one multiplication in samplesPerSymbol.
 type TXPulseShaper struct {
 	rrcTaps          []float64
 	samplesPerSymbol int
-	delay            []float64 // circular delay line, length = len(rrcTaps)
-	delayIdx         int       // write position
+	fir              *RationalResampler
+	symbols          []float64 // Process's symbols, as the filter takes them
 }
 
 // NewTXPulseShaper creates a new TX pulse shaper.
@@ -466,16 +477,13 @@ func NewTXPulseShaper(taps []float64, sps int) *TXPulseShaper {
 	return &TXPulseShaper{
 		rrcTaps:          taps,
 		samplesPerSymbol: sps,
-		delay:            make([]float64, len(taps)),
+		fir:              newRationalResampler(taps, sps, 1),
 	}
 }
 
-// Reset clears the delay line for a new transmission.
+// Reset empties the filter for a new transmission.
 func (p *TXPulseShaper) Reset() {
-	for i := range p.delay {
-		p.delay[i] = 0
-	}
-	p.delayIdx = 0
+	p.fir.Reset()
 }
 
 // Flush returns the rest of the filter's output, as if zero symbols followed
@@ -492,109 +500,11 @@ func (p *TXPulseShaper) Flush() []float64 {
 // Process converts a batch of symbols to pulse-shaped baseband samples.
 // Output length = len(symbols) * samplesPerSymbol.
 func (p *TXPulseShaper) Process(symbols []m17.Symbol) []float64 {
-	out := make([]float64, 0, len(symbols)*p.samplesPerSymbol)
+	p.symbols = p.symbols[:0]
 	for _, sym := range symbols {
-		for j := range p.samplesPerSymbol {
-			// Insert symbol at first sample, zeros for the rest (upsampling)
-			if j == 0 {
-				p.delay[p.delayIdx] = float64(sym)
-			} else {
-				p.delay[p.delayIdx] = 0
-			}
-			p.delayIdx = (p.delayIdx + 1) % len(p.delay)
-
-			// Convolve: walk the delay line backwards through the taps
-			var acc float64
-			idx := p.delayIdx
-			for t := range p.rrcTaps {
-				idx--
-				if idx < 0 {
-					idx = len(p.delay) - 1
-				}
-				acc += p.delay[idx] * p.rrcTaps[t]
-			}
-			out = append(out, acc)
-		}
+		p.symbols = append(p.symbols, float64(sym))
 	}
-	return out
-}
-
-// --- Batch Rational Resampler ---
-
-// BatchResampler performs polyphase rational resampling on a batch of samples.
-// Output rate = input rate * interpFactor / decimFactor.
-// State persists across calls for waveform continuity.
-type BatchResampler struct {
-	interpFactor int
-	decimFactor  int
-	phases       [][]float64 // polyphase decomposition
-	buffer       []float64   // circular delay line
-	bufIdx       int
-	outPhase     int // current output phase counter
-}
-
-// NewBatchResampler creates a batch rational resampler.
-// For 24000 → 125000 Hz, use interp=125, decim=24.
-func NewBatchResampler(interpFactor, decimFactor int) *BatchResampler {
-	cutoffNorm := 1.0 / float64(max(interpFactor, decimFactor))
-	tapsPerPhase := 24
-	taps := designLowpassFIR(interpFactor*tapsPerPhase, cutoffNorm, interpFactor)
-
-	tapsPerPhase = len(taps) / interpFactor
-	phases := make([][]float64, interpFactor)
-	for p := range interpFactor {
-		phases[p] = make([]float64, tapsPerPhase)
-		for t := range tapsPerPhase {
-			phases[p][t] = taps[t*interpFactor+p]
-		}
-	}
-
-	return &BatchResampler{
-		interpFactor: interpFactor,
-		decimFactor:  decimFactor,
-		phases:       phases,
-		buffer:       make([]float64, tapsPerPhase),
-	}
-}
-
-// Reset clears the delay line for a new transmission.
-func (r *BatchResampler) Reset() {
-	for i := range r.buffer {
-		r.buffer[i] = 0
-	}
-	r.bufIdx = 0
-	r.outPhase = 0
-}
-
-// Process resamples a batch of input samples.
-// Output length ≈ len(input) * interpFactor / decimFactor.
-func (r *BatchResampler) Process(input []float64) []float64 {
-	// Estimate output size: ceil(len(input) * interp / decim) + margin
-	estOut := len(input)*r.interpFactor/r.decimFactor + r.interpFactor
-	out := make([]float64, 0, estOut)
-
-	for _, sample := range input {
-		r.buffer[r.bufIdx] = sample
-		r.bufIdx = (r.bufIdx + 1) % len(r.buffer)
-
-		for r.outPhase < r.interpFactor {
-			phase := r.outPhase
-			var acc float64
-			idx := r.bufIdx
-			for t := range len(r.buffer) {
-				idx--
-				if idx < 0 {
-					idx = len(r.buffer) - 1
-				}
-				acc += r.buffer[idx] * r.phases[phase][t]
-			}
-			out = append(out, acc)
-			r.outPhase += r.decimFactor
-		}
-		r.outPhase -= r.interpFactor
-	}
-
-	return out
+	return slices.Clone(p.fir.Process(p.symbols))
 }
 
 // --- FM Modulator (batch) ---
@@ -642,8 +552,34 @@ func (fm *BatchFMModulator) Modulate(baseband []float64, deviationHz float64) []
 		} else if fm.phase < -math.Pi {
 			fm.phase += 2 * math.Pi
 		}
-		out[i] = complex(math.Cos(fm.phase), math.Sin(fm.phase))
+		out[i] = unitIQ(fm.phase)
 	}
 
 	return out
+}
+
+// unitCircle is e^(jφ) at unitCircleSteps evenly spaced phases.
+const unitCircleSteps = 256
+
+var unitCircle = func() (t [unitCircleSteps]complex128) {
+	for i := range t {
+		sin, cos := math.Sincos(2 * math.Pi * float64(i) / unitCircleSteps)
+		t[i] = complex(cos, sin)
+	}
+	return t
+}()
+
+// unitIQ returns e^(jφ) for φ within ±2π.
+//
+// It turns the nearest point of unitCircle by the little that is left, at most
+// π/256, for which a few terms of the series are enough: the error is under
+// 1e-9, or 2 steps of a 32-bit sample. math.Sin and math.Cos, in software and
+// once per sample, took a good part of the time a slow core spent transmitting.
+func unitIQ(phase float64) complex128 {
+	const step = 2 * math.Pi / unitCircleSteps
+	i := int(phase*(1/step) + 2*unitCircleSteps + 0.5) // positive, so this rounds
+	d := phase - float64(i-2*unitCircleSteps)*step
+	c, s := 1-d*d/2, d*(1-d*d/6)
+	p := unitCircle[i%unitCircleSteps]
+	return complex(real(p)*c-imag(p)*s, imag(p)*c+real(p)*s)
 }

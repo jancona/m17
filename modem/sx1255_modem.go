@@ -126,7 +126,7 @@ type SX1255 struct {
 
 	// TX DSP state — persists across writeSymbols calls within a transmission
 	txMod       *BasebandModulator
-	txResampler *BatchResampler
+	txResampler *RationalResampler
 	txFMMod     *BatchFMModulator
 
 	// Configuration
@@ -254,7 +254,7 @@ func NewSX1255(
 
 	// Initialize TX DSP pipeline state
 	m.txMod = NewBasebandModulator()
-	m.txResampler = NewBatchResampler(125, 24) // 24 kSa/s → 125 kSa/s
+	m.txResampler = NewRationalResampler(125, 24) // 24 kSa/s → 125 kSa/s
 	m.txFMMod = NewBatchFMModulator(float64(sampleRateSX1255))
 
 	// TX safety timer: auto-disable TX PA on timeout

@@ -47,7 +47,7 @@ func TestSX1255Loopback(t *testing.T) {
 
 	// Same chain and constants as SX1255.modulate.
 	shaper := NewTXPulseShaper(rrcTaps5, 5)
-	resampler := NewBatchResampler(125, 24)
+	resampler := NewRationalResampler(125, 24)
 	fm := NewBatchFMModulator(float64(sampleRateSX1255))
 	baseband := shaper.Process(syms)
 	for i := range baseband {
