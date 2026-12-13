@@ -169,6 +169,31 @@ const packetEndMargin = 2 * m17.FrameTime
 // command: 40 ms. The firmware takes no other size (its BSB_SIZE).
 const cc1200TXBlock = samplesPerSecond * int(m17.FrameTime/time.Millisecond) / 1000
 
+// cc1200RXBlock is the number of samples, one byte each, in an RX-data message
+// from the modem: 40 ms.
+const cc1200RXBlock = 960
+
+// cc1200RXWait returns how long to wait, having read the header of an RX-data
+// message, before reading its samples.
+//
+// The modem sends the message in one go, which takes about 21 ms at 460800
+// baud, and a read returns as soon as there is anything to return, about 8
+// bytes. Reading all the while takes some 3000 reads a second. Nothing can be
+// done with the samples until the last has arrived, so wait until they should
+// have, and then read them together.
+//
+// The wait is at most half the time between messages. That way the receiver
+// keeps up, and catches up after a delay, even if the port is faster than its
+// Speed setting says, as a USB one may be.
+func cc1200RXWait(baudRate int) time.Duration {
+	const most = cc1200RXBlock * time.Second / samplesPerSecond / 2
+	if baudRate <= 0 {
+		return 0
+	}
+	// 10 bits to a byte: start, 8 data, stop
+	return min(cc1200RXBlock*10*time.Second/time.Duration(baudRate), most)
+}
+
 // Values calculated by SP5WWP to apply a 48us pre-emphasis
 var iirBParam = []float64{2.8233128196365653, -1.0349763850514728}
 var iirAParam = []float64{1.0, 0.7883364345850924}
@@ -180,6 +205,7 @@ type gpioLine interface {
 
 type CC1200 struct {
 	modem     io.ReadWriteCloser
+	rxWait    time.Duration  // see cc1200RXWait
 	rxSamples *rxQueue[byte] // from the modem, one int8 each
 	txMod     *BasebandModulator
 	frameSink func(typ uint16, softBits []m17.SoftBit)
@@ -240,6 +266,7 @@ func NewCC1200(
 	port, baudRate, nRSTPin, boot0Pin, zmqPort := st.port, st.speed, st.nRSTPin, st.boot0Pin, st.zmqPort
 
 	ret := &CC1200{
+		rxWait:     cc1200RXWait(baudRate),
 		rxSamples:  newRXQueue[byte]("CC1200", samplesPerSecond, time.Second),
 		txMod:      NewBasebandModulator(),
 		cmdSource:  make(chan commandV2, 1),
@@ -375,6 +402,9 @@ func (m *CC1200) processReceivedData(zmqSource chan byte) {
 			break
 		}
 
+		if cmd.cmd == cc1200CmdRXData {
+			time.Sleep(m.rxWait)
+		}
 		_, err = io.ReadFull(m.modem, cmd.data)
 		if err != nil {
 			log.Printf("[ERROR] Error reading data from modem: %v", err)
