@@ -395,14 +395,59 @@ func (m *SX1255) openALSAPlayback() error {
 	return nil
 }
 
-// sx1255WriteSymbols converts M17 symbols to IQ samples via the TX DSP
-// pipeline and writes them to the ALSA playback device.
+// txStartBurstsSX1255 is how many bursts (40 ms each) are made before a
+// transmission starts to play. Playback starts as soon as an ALSA period (33 ms)
+// is written, so if the first burst were written alone, the next would have to
+// be ready within 40 ms, which a slow core misses. Three fit in the 131 ms
+// buffer, so writing them doesn't block.
+const txStartBurstsSX1255 = 3
+
+// sx1255WriteBursts converts bursts of M17 symbols to IQ samples and writes them
+// to the ALSA playback device. start says that a transmission starts with them:
+// the first txStartBurstsSX1255 are then written together.
+func (m *SX1255) sx1255WriteBursts(bursts [][]m17.Symbol, start bool) error {
+	return m.modulateBursts(bursts, start, func(iq []complex128) error {
+		if err := m.sx1255WriteIQ(iq); err != nil {
+			return err
+		}
+		// Data is still flowing: push back the safety timeout. Without this a
+		// packet longer than the timeout (about 8 frames) had its PA switched
+		// off part way through.
+		if m.txTimer != nil {
+			m.txTimer.Reset(txTimeoutSX1255)
+		}
+		return nil
+	})
+}
+
+// modulateBursts passes the IQ samples of bursts to write, a burst at a time
+// but for those at the start of a transmission (see sx1255WriteBursts).
+func (m *SX1255) modulateBursts(bursts [][]m17.Symbol, start bool, write func([]complex128) error) error {
+	together := 1
+	if start {
+		together = txStartBurstsSX1255
+	}
+	for len(bursts) > 0 {
+		n := min(together, len(bursts))
+		var iq []complex128
+		for _, syms := range bursts[:n] {
+			iq = append(iq, m.modulate(syms)...)
+		}
+		if err := write(iq); err != nil {
+			return err
+		}
+		bursts, together = bursts[n:], 1
+	}
+	return nil
+}
+
+// modulate converts M17 symbols to IQ samples via the TX DSP pipeline.
 //
-// Pipeline: symbols → BasebandModulator (RRC pulse shaping, Hz) → resample 24k→125k → FM mod → IQ → ALSA
+// Pipeline: symbols → BasebandModulator (RRC pulse shaping, Hz) → resample 24k→125k → FM mod → IQ
 //
 // The DSP state (pulse shaper, resampler, FM modulator) persists on the modem
 // struct so that consecutive calls produce a continuous waveform.
-func (m *SX1255) sx1255WriteSymbols(symbols []m17.Symbol) error {
+func (m *SX1255) modulate(symbols []m17.Symbol) []complex128 {
 	// 1. RRC pulse shaping: symbols → baseband in Hz at 24 kSa/s (5 sps).
 	// Symbol ±3 produces ±2400 Hz deviation.
 	baseband24k := m.txMod.Modulate(symbols)
@@ -412,19 +457,7 @@ func (m *SX1255) sx1255WriteSymbols(symbols []m17.Symbol) error {
 
 	// 3. FM modulate: baseband → complex IQ at 125 kSa/s. The baseband is
 	// already in Hz, so one unit is one Hz of deviation.
-	iq := m.txFMMod.Modulate(baseband125k, 1.0)
-
-	// 4. Pack complex IQ → stereo S32_LE bytes and write to ALSA
-	if err := m.sx1255WriteIQ(iq); err != nil {
-		return err
-	}
-	// Data is still flowing: push back the safety timeout. Without this a
-	// packet longer than the timeout (about 8 frames) had its PA switched
-	// off part way through.
-	if m.txTimer != nil {
-		m.txTimer.Reset(txTimeoutSX1255)
-	}
-	return nil
+	return m.txFMMod.Modulate(baseband125k, 1.0)
 }
 
 // sx1255WriteIQ packs complex128 IQ samples as stereo S32_LE and writes
