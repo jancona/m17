@@ -45,7 +45,7 @@ func TestSX1255Loopback(t *testing.T) {
 	}
 	t.Logf("synthesised %d symbols (%.2f s)", len(syms), float64(len(syms))/4800)
 
-	// Same chain and constants as sx1255WriteSymbols.
+	// Same chain and constants as SX1255.modulate.
 	shaper := NewTXPulseShaper(rrcTaps5, 5)
 	resampler := NewBatchResampler(125, 24)
 	fm := NewBatchFMModulator(float64(sampleRateSX1255))

@@ -506,11 +506,9 @@ func (m *SX1255) TransmitPacket(p m17.Packet) error {
 	if err != nil {
 		return err
 	}
-	for _, syms := range bursts {
-		err = m.sx1255WriteSymbols(syms)
-		if err != nil {
-			return fmt.Errorf("failed to send packet: %w", err)
-		}
+	err = m.sx1255WriteBursts(bursts, true)
+	if err != nil {
+		return fmt.Errorf("failed to send packet: %w", err)
 	}
 
 	log.Printf("[DEBUG] SX1255 Finished TransmitPacket")
@@ -551,12 +549,10 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		m.stopTX()
 		return err
 	}
-	for _, syms := range bursts {
-		err = m.sx1255WriteSymbols(syms)
-		if err != nil {
-			m.stopTX()
-			return fmt.Errorf("failed to send stream: %w", err)
-		}
+	err = m.sx1255WriteBursts(bursts, firstFrame)
+	if err != nil {
+		m.stopTX()
+		return fmt.Errorf("failed to send stream: %w", err)
 	}
 
 	if sd.LastFrame {

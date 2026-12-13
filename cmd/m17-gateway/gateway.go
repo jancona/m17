@@ -315,6 +315,7 @@ func main() {
 		defer cfg.mqtt.Close() // after g.Close (deferred later), so its messages go out
 	}
 	setupLogging(cfg)
+	allowBlockingCalls()
 
 	// // Server for pprof
 	// go func() {
