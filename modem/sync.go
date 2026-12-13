@@ -123,3 +123,31 @@ func syncDistance(symbols []m17.Symbol, offset int, sps int) (float32, uint16, f
 	}
 	return float32(best), bestTyp, bestDC
 }
+
+// maybeSync reports whether a sync might start at the front of symbols. It is
+// false only where syncDistance can't come out under its type's threshold,
+// and takes a small part of the time, so the search can skip most positions.
+//
+// Symbols 8 to 15 are a sync word or an EOT marker in every pattern of
+// syncDistance's. The squared distance over those 8 alone, with the best
+// offset for them fitted out, is at most that over the whole pattern.
+func maybeSync(symbols []m17.Symbol, sps int) bool {
+	symbols = symbols[8*sps : 15*sps+1]
+	v0, v1, v2, v3 := symbols[0], symbols[sps], symbols[2*sps], symbols[3*sps]
+	v4, v5, v6, v7 := symbols[4*sps], symbols[5*sps], symbols[6*sps], symbols[7*sps]
+
+	// With v̄ and t̄ the means of the symbols and of the pattern, the squared
+	// distance is Σ(v−v̄)² − 2·Σ(v−v̄)(t−t̄) + Σ(t−t̄)². The last is 67.5 for
+	// the sync words and 31.5 for the EOT marker. The middle sum is 6 times
+	// the sum of v−v̄ over the pattern's +3s (or −6 times that over its −3s).
+	mean := (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7) / 8
+	energy := v0*v0 + v1*v1 + v2*v2 + v3*v3 + v4*v4 + v5*v5 + v6*v6 + v7*v7 - 8*mean*mean
+	stream := v4 + v5 + v7 - 3*mean // the LSF sync word is this one negated
+	packet := v0 + v2 + v3 - 3*mean
+	eot := mean - v6
+
+	const slack = 0.5 // for rounding
+	return energy-12*max(stream, -stream)+67.5 < streamSyncThreshold*streamSyncThreshold+slack ||
+		energy-12*packet+67.5 < packetSyncThreshold*packetSyncThreshold+slack ||
+		energy-12*eot+31.5 < eotSyncThreshold*eotSyncThreshold+slack
+}

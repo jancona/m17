@@ -3,8 +3,10 @@
 package modem
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/rand"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -118,5 +120,48 @@ func BenchmarkSyncDistance(b *testing.B) {
 	}
 	for b.Loop() {
 		syncDistance(symbols, 0, basebandSPS)
+	}
+}
+
+// BenchmarkSymbolSearch is the whole sync search, over a second of symbols:
+// receiver noise, and back-to-back transmissions.
+func BenchmarkSymbolSearch(b *testing.B) {
+	r := rand.New(rand.NewSource(1))
+	noise := make([]byte, samplesPerSecond)
+	for i := range noise {
+		noise[i] = byte(int8(max(-128, min(127, r.NormFloat64()*40))))
+	}
+	p, err := m17.NewPacket("N1ADJ", "N1ADJ 8", m17.PacketTypeSMS, append(bytes.Repeat([]byte("M17 "), 100), 0))
+	if err != nil {
+		b.Fatal(err)
+	}
+	bb, err := PacketBaseband(*p)
+	if err != nil {
+		b.Fatal(err)
+	}
+	rx, err := newBasebandRX(BasebandSampleRate)
+	if err != nil {
+		b.Fatal(err)
+	}
+	signal := slices.Clone(rx.Process(bb))
+	for len(signal) < samplesPerSecond {
+		signal = append(signal, signal...)
+	}
+	for _, in := range []struct {
+		name    string
+		symbols []float32
+	}{
+		{"Noise", newCC1200RX().Process(noise)},
+		{"Signal", signal[:samplesPerSecond]},
+	} {
+		b.Run(in.name, func(b *testing.B) {
+			search := newSymbolSearch(func(uint16, []m17.SoftBit) {}, basebandSPS)
+			for b.Loop() {
+				for block := range slices.Chunk(in.symbols, 480) {
+					search.Process(block)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*len(in.symbols)), "ns/sample")
+		})
 	}
 }

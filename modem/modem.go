@@ -68,6 +68,9 @@ func (s *symbolSearch) Flush() {
 // step looks for a sync burst at the front of symbols, which must hold at
 // least s.window, and returns what is left to search.
 func (s *symbolSearch) step(symbols []m17.Symbol) []m17.Symbol {
+	if !maybeSync(symbols, s.sps) {
+		return symbols[1:]
+	}
 	// Euclidean distance to each pattern, with the carrier offset fitted out
 	// (dc, in symbol units)
 	dist, typ, dc := syncDistance(symbols, 0, s.sps)
