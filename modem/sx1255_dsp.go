@@ -3,6 +3,7 @@ package modem
 import (
 	"math"
 	"math/cmplx"
+	"slices"
 
 	"github.com/jancona/m17"
 )
@@ -23,13 +24,13 @@ func NewComplexDCRemoval(alpha float64) *ComplexDCRemoval {
 }
 
 func (f *ComplexDCRemoval) Process(samples []complex128) []complex128 {
-	f.out = f.out[:0]
-	for _, sample := range samples {
+	f.out = slices.Grow(f.out[:0], len(samples))[:len(samples)]
+	for n, sample := range samples {
 		i := real(sample)
 		q := imag(sample)
 		f.avgI = f.alpha*f.avgI + (1-f.alpha)*i
 		f.avgQ = f.alpha*f.avgQ + (1-f.alpha)*q
-		f.out = append(f.out, complex(i-f.avgI, q-f.avgQ))
+		f.out[n] = complex(i-f.avgI, q-f.avgQ)
 	}
 	return f.out
 }
@@ -152,99 +153,107 @@ func (f *FMDemodAFC) process(sample complex128) float64 {
 	return d - f.offset
 }
 
-// --- Polyphase Decimating FIR Filter ---
+// --- Decimating FIR Filter ---
 
-// PolyphaseDecimator performs efficient decimation with FIR filtering using
-// a polyphase decomposition. The input is complex IQ; the output is complex IQ
-// at a lower sample rate. The FIR acts as a lowpass anti-alias/channel filter.
+// PolyphaseDecimator filters complex IQ with a real FIR and keeps one output
+// in every decimFactor. The FIR acts as a lowpass anti-alias/channel filter.
+// Only the outputs that are kept are computed, which is all that a polyphase
+// structure would save:
 //
-// The full-rate FIR H(z) is decomposed into M subfilters E_0..E_{M-1}.
-// For each block of M input samples, ONE output is produced:
+//	y[n] = Σ_k taps[k] · x[nM + M − 1 − k]
 //
-//	y[n] = Σ_{p=0}^{M-1} Σ_{k} E_p[k] · x[nM − p − kM]
-//
-// All M input samples contribute to the output through their respective
-// phase subfilters, providing proper anti-alias filtering before decimation.
+// The samples are kept in order, I and Q apart, so that each output is a sum
+// over plain slices. This is the receiver's most expensive stage.
 type PolyphaseDecimator struct {
 	decimFactor int
-	phases      [][]float64  // phases[phase][tap] — M subfilters
-	buffer      []complex128 // circular delay line, length = numTaps (full prototype length)
-	bufIdx      int          // write position in circular buffer
-	count       int          // input sample counter
+	taps        []float64 // in the order of the samples, oldest first
+	symmetric   bool      // taps read the same both ways
+	i, q        []float64 // the last len(taps)−1 samples, then new ones
+	skip        int       // new samples to pass over before the next output
 	out         []complex128
 }
 
-// NewPolyphaseDecimator creates a polyphase decimating FIR filter.
-// taps is the full prototype lowpass FIR filter (length should be a multiple of decimFactor).
+// NewPolyphaseDecimator creates a decimating FIR filter.
+// taps is the lowpass FIR filter, for the input rate.
 // decimFactor is the decimation ratio.
 func NewPolyphaseDecimator(taps []float64, decimFactor int) *PolyphaseDecimator {
-	// Pad taps to a multiple of decimFactor
-	padded := taps
-	if len(padded)%decimFactor != 0 {
-		pad := decimFactor - len(padded)%decimFactor
-		padded = make([]float64, len(taps)+pad)
-		copy(padded, taps)
-	}
-
-	tapsPerPhase := len(padded) / decimFactor
-	phases := make([][]float64, decimFactor)
-	for p := range decimFactor {
-		phases[p] = make([]float64, tapsPerPhase)
-		for t := range tapsPerPhase {
-			phases[p][t] = padded[t*decimFactor+p]
+	reversed := slices.Clone(taps)
+	slices.Reverse(reversed)
+	// The designed filters are symmetric up to rounding.
+	symmetric := len(taps)%2 == 0
+	for k := range taps {
+		if math.Abs(taps[k]-reversed[k]) > 1e-12 {
+			symmetric = false
 		}
 	}
-
 	return &PolyphaseDecimator{
 		decimFactor: decimFactor,
-		phases:      phases,
-		// Full-length buffer holds all recent input samples so that every
-		// sample contributes to the output through the correct phase subfilter.
-		buffer: make([]complex128, len(padded)),
+		taps:        reversed,
+		symmetric:   symmetric,
+		i:           make([]float64, len(taps)-1),
+		q:           make([]float64, len(taps)-1),
+		skip:        decimFactor - 1,
 	}
 }
 
 func (f *PolyphaseDecimator) Process(samples []complex128) []complex128 {
-	f.out = f.out[:0]
 	for _, sample := range samples {
-		f.process(sample)
+		f.i = append(f.i, real(sample))
+		f.q = append(f.q, imag(sample))
 	}
+	f.out = f.out[:0]
+	n := len(f.taps)
+	start := f.skip
+	for ; start+n <= len(f.i); start += f.decimFactor {
+		i, q := f.i[start:start+n], f.q[start:start+n]
+		if f.symmetric {
+			f.out = append(f.out, firSymmetric(f.taps[:n/2], i, q))
+		} else {
+			f.out = append(f.out, complex(dot(f.taps, i), dot(f.taps, q)))
+		}
+	}
+	// Move the samples still needed to the front.
+	keep := len(f.i) - (n - 1)
+	f.skip = start - keep
+	f.i = f.i[:copy(f.i, f.i[keep:])]
+	f.q = f.q[:copy(f.q, f.q[keep:])]
 	return f.out
 }
 
-// process takes one sample and appends any output to f.out.
-func (f *PolyphaseDecimator) process(sample complex128) {
-	// Store EVERY input sample into the full-length circular buffer.
-	f.buffer[f.bufIdx] = sample
-	f.bufIdx = (f.bufIdx + 1) % len(f.buffer)
-	f.count++
-
-	// Produce output only on every M-th input sample (end of each block).
-	if f.count%f.decimFactor != 0 {
-		return
+// firSymmetric filters i and q with symmetric taps, of which half is the first
+// half. Adding the two samples that share a tap first halves the
+// multiplications.
+func firSymmetric(half, i, q []float64) complex128 {
+	n := len(half)
+	i0, i1 := i[:n], i[n:2*n]
+	q0, q1 := q[:n], q[n:2*n]
+	var accI, accQ float64
+	for k, h := range half {
+		m := n - 1 - k
+		accI += h * (i0[k] + i1[m])
+		accQ += h * (q0[k] + q1[m])
 	}
+	return complex(accI, accQ)
+}
 
-	// Compute the polyphase output. x[nM] is the newest sample, so subfilter
-	// E_p starts at the sample p before it and steps back M at a time.
-	var acc complex128
-	M := f.decimFactor
-	tapsPerPhase := len(f.phases[0])
-	for p := range M {
-		startIdx := f.bufIdx - 1 - p
-		if startIdx < 0 {
-			startIdx += len(f.buffer)
-		}
-		for t := range tapsPerPhase {
-			// Walk backwards by M samples for each tap
-			idx := startIdx - t*M
-			for idx < 0 {
-				idx += len(f.buffer)
-			}
-			acc += f.buffer[idx] * complex(f.phases[p][t], 0)
-		}
+// dot returns Σ a[k]·b[k]. b must be at least as long as a.
+//
+// It keeps four sums going, so that an addition needn't wait for the one
+// before it. On a Pi Zero 2 W that takes 40% off the time.
+func dot(a, b []float64) float64 {
+	b = b[:len(a)]
+	var s0, s1, s2, s3 float64
+	for len(a) >= 4 && len(b) >= 4 {
+		s0 += a[0] * b[0]
+		s1 += a[1] * b[1]
+		s2 += a[2] * b[2]
+		s3 += a[3] * b[3]
+		a, b = a[4:], b[4:]
 	}
-
-	f.out = append(f.out, acc)
+	for k, v := range a {
+		s0 += v * b[k]
+	}
+	return s0 + s1 + s2 + s3
 }
 
 // --- Rational Resampler ---
@@ -255,10 +264,9 @@ func (f *PolyphaseDecimator) process(sample complex128) {
 type RationalResampler struct {
 	interpFactor int
 	decimFactor  int
-	phases       [][]float64 // polyphase decomposition: phases[phase][tap]
-	buffer       []float64   // circular delay line
-	bufIdx       int
-	outPhase     int // current output phase counter
+	phases       [][]float64 // polyphase decomposition: phases[phase][tap], oldest sample's tap first
+	samples      []float64   // the last taps−1 samples, then new ones
+	outPhase     int         // current output phase counter
 	out          []float64
 }
 
@@ -282,7 +290,7 @@ func NewRationalResampler(interpFactor, decimFactor int) *RationalResampler {
 	for p := range interpFactor {
 		phases[p] = make([]float64, tapsPerPhase)
 		for t := range tapsPerPhase {
-			phases[p][t] = taps[t*interpFactor+p]
+			phases[p][tapsPerPhase-1-t] = taps[t*interpFactor+p]
 		}
 	}
 
@@ -290,45 +298,29 @@ func NewRationalResampler(interpFactor, decimFactor int) *RationalResampler {
 		interpFactor: interpFactor,
 		decimFactor:  decimFactor,
 		phases:       phases,
-		buffer:       make([]float64, tapsPerPhase),
+		samples:      make([]float64, tapsPerPhase-1),
 	}
 }
 
 func (r *RationalResampler) Process(samples []float64) []float64 {
+	r.samples = append(r.samples, samples...)
 	r.out = r.out[:0]
-	for _, sample := range samples {
-		r.process(sample)
-	}
-	return r.out
-}
-
-// process takes one sample and appends any output to r.out.
-func (r *RationalResampler) process(sample float64) {
-	// Insert new input sample into circular buffer
-	r.buffer[r.bufIdx] = sample
-	r.bufIdx = (r.bufIdx + 1) % len(r.buffer)
-
-	// Polyphase rational resampling:
-	// Output samples are produced at times t_out = k / (Fs_in * L)
-	// where L = interpFactor, and we skip every M = decimFactor output phases.
-	// outPhase tracks our position in the polyphase filter bank (0..interpFactor-1).
-	// For each input sample, produce all outputs whose phase index < interpFactor,
-	// then subtract interpFactor to signal we need the next input.
-	for r.outPhase < r.interpFactor {
-		phase := r.outPhase
-		var acc float64
-		idx := r.bufIdx
-		for t := range len(r.buffer) {
-			idx--
-			if idx < 0 {
-				idx = len(r.buffer) - 1
-			}
-			acc += r.buffer[idx] * r.phases[phase][t]
+	taps := len(r.phases[0])
+	for n := range samples {
+		// Polyphase rational resampling:
+		// Output samples are produced at times t_out = k / (Fs_in * L)
+		// where L = interpFactor, and we skip every M = decimFactor output phases.
+		// outPhase tracks our position in the polyphase filter bank (0..interpFactor-1).
+		// For each input sample, produce all outputs whose phase index < interpFactor,
+		// then subtract interpFactor to signal we need the next input.
+		for r.outPhase < r.interpFactor {
+			r.out = append(r.out, dot(r.phases[r.outPhase], r.samples[n:n+taps]))
+			r.outPhase += r.decimFactor
 		}
-		r.out = append(r.out, acc)
-		r.outPhase += r.decimFactor
+		r.outPhase -= r.interpFactor
 	}
-	r.outPhase -= r.interpFactor
+	r.samples = r.samples[:copy(r.samples, r.samples[len(samples):])]
+	return r.out
 }
 
 // --- FIR Filter Design ---

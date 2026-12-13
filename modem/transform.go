@@ -210,8 +210,7 @@ func (t *Scaler[T]) Process(samples []T) []T {
 
 // Transform samples to float32 symbols by RRC filtering them
 type SampleToSymbol struct { // Make this generic in the future?
-	delay        []float64 // circular delay line, length = len(rrcTaps)
-	delayIdx     int       // write position, which holds the oldest sample
+	samples      []float64 // the last len(rrcTaps)−1 samples, then new ones
 	rrcTaps      []float64
 	scalingCoeff float64
 	out          []float32
@@ -219,30 +218,19 @@ type SampleToSymbol struct { // Make this generic in the future?
 
 func NewSampleToSymbol(rrcTaps []float64, scalingCoeff float64) *SampleToSymbol {
 	return &SampleToSymbol{
-		delay:        make([]float64, len(rrcTaps)),
+		samples:      make([]float64, len(rrcTaps)-1),
 		rrcTaps:      rrcTaps,
 		scalingCoeff: scalingCoeff,
 	}
 }
 
 func (t *SampleToSymbol) Process(samples []float64) []float32 {
+	t.samples = append(t.samples, samples...)
 	t.out = t.out[:0]
-	for _, sample := range samples {
-		t.delay[t.delayIdx] = sample
-		t.delayIdx = (t.delayIdx + 1) % len(t.delay)
-
-		var symbol float64
-		idx := t.delayIdx
-		for _, tap := range t.rrcTaps {
-			symbol += tap * t.delay[idx]
-			idx++
-			if idx == len(t.delay) {
-				idx = 0
-			}
-		}
-		symbol *= t.scalingCoeff
-		t.out = append(t.out, float32(symbol))
+	for n := range samples {
+		t.out = append(t.out, float32(dot(t.rrcTaps, t.samples[n:])*t.scalingCoeff))
 	}
+	t.samples = t.samples[:copy(t.samples, t.samples[len(samples):])]
 	return t.out
 }
 

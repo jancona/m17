@@ -241,27 +241,41 @@ func TestPolyphaseDecimator(t *testing.T) {
 // the whole filter and keeping every decimFactor'th sample.
 func TestPolyphaseDecimatorIsFIR(t *testing.T) {
 	const decimFactor = 5
-	taps := designChannelFilter(12500, sampleRateSX1255, 200)
 	r := rand.New(rand.NewSource(1))
+	uneven := make([]float64, 60)
+	for i := range uneven {
+		uneven[i] = r.NormFloat64()
+	}
 	in := make([]complex128, 2000)
 	for i := range in {
 		in[i] = complex(r.NormFloat64(), r.NormFloat64())
 	}
-	out := NewPolyphaseDecimator(taps, decimFactor).Process(in)
-	if len(out) != len(in)/decimFactor {
-		t.Fatalf("%d outputs, want %d", len(out), len(in)/decimFactor)
-	}
-	for n, got := range out {
-		newest := (n+1)*decimFactor - 1
-		var want complex128
-		for k, tap := range taps {
-			if newest-k >= 0 {
-				want += in[newest-k] * complex(tap, 0)
+	for _, tt := range []struct {
+		name string
+		taps []float64
+	}{
+		{"channel filter", designChannelFilter(12500, sampleRateSX1255, 200)},
+		{"not symmetric", uneven},
+		{"odd length", designChannelFilter(12500, sampleRateSX1255, 43)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			out := NewPolyphaseDecimator(tt.taps, decimFactor).Process(in)
+			if len(out) != len(in)/decimFactor {
+				t.Fatalf("%d outputs, want %d", len(out), len(in)/decimFactor)
 			}
-		}
-		if cmplx.Abs(got-want) > 1e-12 {
-			t.Fatalf("output %d is %v, want %v", n, got, want)
-		}
+			for n, got := range out {
+				newest := (n+1)*decimFactor - 1
+				var want complex128
+				for k, tap := range tt.taps {
+					if newest-k >= 0 {
+						want += in[newest-k] * complex(tap, 0)
+					}
+				}
+				if cmplx.Abs(got-want) > 1e-12 {
+					t.Fatalf("output %d is %v, want %v", n, got, want)
+				}
+			}
+		})
 	}
 }
 
