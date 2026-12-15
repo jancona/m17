@@ -448,7 +448,8 @@ type Gateway struct {
 	netStreamActive bool
 	lastFrameTimer  *time.Timer
 	lastLSF         *m17.LSF // Workaround for reflectors that change the SRC during the stream
-	lastNetFN       uint16   // the current Internet stream's latest frame number
+	firstNetFN      uint16   // the current Internet stream's first frame number heard
+	lastNetFN       uint16   // and its latest
 	lastStreamID    uint16
 	netStreamHeld   bool         // reflector voice is being held back
 	ownReport       *ownReport   // the gateway's own transmission being reported as network voice
@@ -458,6 +459,10 @@ type Gateway struct {
 	rfHeld          bool         // the current RF stream's repeat is being held back
 	// The echo being recorded; only the decoder's goroutine uses it
 	echoStream []m17.StreamDatagram
+	// The first frame number heard of the current RF stream, once
+	// rfFirstHeard; only the decoder's goroutine uses them
+	rfFirstFN    uint16
+	rfFirstHeard bool
 	// Once running, only used through speak
 	audioClips map[string][]byte
 
@@ -610,6 +615,7 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		g.report().voiceStart("network", &lsf, sd.FrameNumber&0x7fff != 0, 0)
 		g.netStreamActive = true
 		g.lastStreamID = sd.StreamID
+		g.firstNetFN = sd.FrameNumber & 0x7fff
 		g.lastLSF = &lsf
 		// Provide a backstop if we don't receive a last frame packet
 		var t *time.Timer
@@ -627,7 +633,7 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	g.report().gnss("network", &lsf)
 	if sd.LastFrame {
 		log.Printf("[DEBUG] End Internet voice stream: %s", sd)
-		g.report().voiceEnd("network", g.lastLSF, int(g.lastNetFN)+1, 0, false)
+		g.report().voiceEnd("network", g.lastLSF, streamFrames(g.firstNetFN, g.lastNetFN), 0, false)
 		g.lastFrameTimer.Stop()
 		g.clearNetStream()
 	}
@@ -644,9 +650,17 @@ func (g *Gateway) netStreamTimedOut(t *time.Timer) {
 		return
 	}
 	log.Printf("[DEBUG] Timed out Internet voice stream %04x", g.lastStreamID)
-	g.report().voiceEnd("network", g.lastLSF, int(g.lastNetFN)+1, 0, true)
+	g.report().voiceEnd("network", g.lastLSF, streamFrames(g.firstNetFN, g.lastNetFN), 0, true)
 	g.clearNetStream()
 	g.netStreamMutex.Unlock()
+}
+
+// streamFrames is the number of frames from first to last, frame numbers
+// both, counted in the 15 bits that wrap. It is the length of a stream as
+// heard: one joined partway through (late entry) does not count the frames
+// before it was joined, which a count from 0 to last would.
+func streamFrames(first, last uint16) int {
+	return int((last-first)&0x7fff) + 1
 }
 
 // clearNetStream forgets the reflector voice stream. Must be called with
@@ -683,6 +697,7 @@ func (g *Gateway) receivedRFLSF(lsf m17.LSF, ber float64) error {
 	if g.getState() == Idle &&
 		lsf.Type[1]&byte(m17.LSFTypeStream) == byte(m17.LSFTypeStream) {
 		g.report().voiceStart("rf", &lsf, false, ber)
+		g.rfFirstHeard = false
 		g.report().gnss("rf", &lsf)
 		switch lsf.Dst.Callsign() {
 		case "/ECHO", "#ECHO":
@@ -714,6 +729,10 @@ func (g *Gateway) receivedRFStreamFrame(lsf m17.LSF, payload []byte, sid, fn uin
 		g.rxStreamEnded()
 	} else {
 		g.rxHeard()
+	}
+	if !g.rfFirstHeard {
+		g.rfFirstFN = fn & 0x7fff
+		g.rfFirstHeard = true
 	}
 	var err error
 	sd := m17.NewStreamDatagram(sid, fn, &lsf, payload)
@@ -798,7 +817,12 @@ func (g *Gateway) receivedRFStreamEOT(lsf m17.LSF, sid, fn uint16, ber float64) 
 	log.Printf("[DEBUG] RF voice stream %04x ended at frame %04x, bit error rate %.2f%% before FEC",
 		sid, fn&0x7fff, ber)
 	// A stream that timed out has no last-frame flag
-	g.report().voiceEnd("rf", &lsf, int(fn&0x7fff)+1, ber, fn&0x8000 == 0)
+	first := fn & 0x7fff
+	if g.rfFirstHeard {
+		first = g.rfFirstFN
+	}
+	g.rfFirstHeard = false
+	g.report().voiceEnd("rf", &lsf, streamFrames(first, fn), ber, fn&0x8000 == 0)
 	return nil
 }
 func (g *Gateway) receivedRFPacket(lsf m17.LSF, payload []byte, ber float64) error {
