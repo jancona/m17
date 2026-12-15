@@ -163,10 +163,11 @@ const txTimeout = endTXWait + 2*m17.FrameTime
 // txStallCC1200 is how long a voice stream may go without a frame before the
 // transmission is ended with an EOT. A reflector stream whose last frame never
 // comes would otherwise run on until the safety timeout switched TX off, with
-// no EOT for receivers. A frame that comes within it continues the stream. It
-// matches the SX1255's, and leaves the EOT time to be written before
-// txTimeout.
-const txStallCC1200 = 6 * m17.FrameTime
+// no EOT for receivers. A frame that comes within it continues the stream.
+// Reflector frames often arrive up to about 270 ms apart, which the modem's
+// buffer rides through, so it is longer than the SX1255's. It stays under
+// txTimeout, which endStalledStream resets before it writes the EOT.
+const txStallCC1200 = 8 * m17.FrameTime
 
 // packetEndMargin is how long TX stays on after a packet's last symbol should
 // have gone out: the modem starts sending a few tens of ms after the first
