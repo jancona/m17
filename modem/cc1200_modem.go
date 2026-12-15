@@ -160,6 +160,14 @@ const (
 const endTXWait = 8 * m17.FrameTime
 const txTimeout = endTXWait + 2*m17.FrameTime
 
+// txStallCC1200 is how long a voice stream may go without a frame before the
+// transmission is ended with an EOT. A reflector stream whose last frame never
+// comes would otherwise run on until the safety timeout switched TX off, with
+// no EOT for receivers. A frame that comes within it continues the stream. It
+// matches the SX1255's, and leaves the EOT time to be written before
+// txTimeout.
+const txStallCC1200 = 6 * m17.FrameTime
+
 // packetEndMargin is how long TX stays on after a packet's last symbol should
 // have gone out: the modem starts sending a few tens of ms after the first
 // write, and switching off sooner clips the EOT.
@@ -210,18 +218,27 @@ type CC1200 struct {
 	txMod     *BasebandModulator
 	frameSink func(typ uint16, softBits []m17.SoftBit)
 
-	mutex      sync.Mutex
-	txState    int         // protected by mutex
-	txStreamID uint16      // stream being transmitted; only TransmitVoiceStream uses it
-	txLICH     lichCounter // its LICH_CNT; only TransmitVoiceStream uses it
-	txPending  []byte      // baseband short of a whole block; only the transmitting goroutine uses it
-	txTimer    *time.Timer
+	mutex     sync.Mutex
+	txState   int         // protected by mutex
+	txPending []byte      // baseband short of a whole block; only the transmitting goroutine uses it
+	txTimer   *time.Timer // safety timeout: switches TX off if no data is sent
+	txDrained time.Time   // when the modem's TX buffer will have played out
+
 	cmdSource  chan commandV2
 	nRST       gpioLine
 	boot0      gpioLine
 	debugLog   *os.File
 	lastTXData time.Time
 	ident      string
+
+	// txStreamMutex serializes TransmitVoiceStream and endStalledStream, and
+	// guards the fields below it.
+	txStreamMutex sync.Mutex
+	txStreamID    uint16      // stream being transmitted
+	txLICH        lichCounter // its LICH_CNT
+	txLastFN      uint16      // frame number of its last frame written
+	txLastFrame   time.Time   // when that frame was written
+	txStallTimer  *time.Timer // ends the stream if no frame follows; see txStallCC1200
 }
 
 // cc1200Config is the CC1200 HAT's [Modem] settings.
@@ -272,14 +289,7 @@ func NewCC1200(
 		cmdSource:  make(chan commandV2, 1),
 		lastTXData: time.Now(),
 	}
-	ret.txTimer = time.AfterFunc(txTimeout, func() {
-		log.Printf("[DEBUG] TX timeout")
-		ret.stopTX()
-		ret.Start()
-	})
-	// Stop it until we transmit
-	ret.txTimer.Stop()
-	ret.txState = txIdleCC1200
+	ret.initTX()
 
 	log.Printf("[DEBUG] Opening modem")
 	err = ret.gpioSetup(nRSTPin, boot0Pin)
@@ -523,6 +533,19 @@ func (m *CC1200) Reset() error {
 }
 
 // Close the modem
+// initTX sets up the transmit timers, stopped until there is something to send.
+func (m *CC1200) initTX() {
+	m.txTimer = time.AfterFunc(txTimeout, func() {
+		log.Printf("[DEBUG] TX timeout")
+		m.stopTX()
+		m.Start()
+	})
+	m.txTimer.Stop()
+	m.txStallTimer = time.AfterFunc(txStallCC1200, m.endStalledStream)
+	m.txStallTimer.Stop()
+	m.txState = txIdleCC1200
+}
+
 func (m *CC1200) Close() error {
 	log.Print("[DEBUG] modem Close()")
 	m.stopRX()
@@ -577,6 +600,8 @@ func (m *CC1200) TransmitPacket(p m17.Packet) error {
 }
 
 func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
+	m.txStreamMutex.Lock()
+	defer m.txStreamMutex.Unlock()
 	// log.Printf("[DEBUG] TransmitVoiceStream id: %04x, fn: %04x, last: %v", sd.StreamID, sd.FrameNumber, sd.LastFrame)
 	m.mutex.Lock()
 	firstFrame := m.txState != txActiveCC1200
@@ -626,8 +651,52 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		log.Printf("[DEBUG] Finished TransmitVoiceStream wait")
 		m.stopTX()
 		m.Start()
+		return nil
 	}
+	m.txLastFN = sd.FrameNumber
+	m.txLastFrame = time.Now()
+	m.txStallTimer.Reset(txStallCC1200)
 	return nil
+}
+
+// endStalledStream ends a voice stream whose frames have stopped coming
+// without a last frame, as a reflector stream does when its last packet is
+// lost or the sender never sends one. It sends an EOT so that receivers end
+// the call, waits for it to go out, and switches TX off. A frame that comes
+// later starts a fresh transmission, with preamble and LSF.
+func (m *CC1200) endStalledStream() {
+	m.txStreamMutex.Lock()
+	defer m.txStreamMutex.Unlock()
+	if time.Since(m.txLastFrame) < txStallCC1200 {
+		// A frame came while this waited for the lock, and reset the timer.
+		return
+	}
+	m.mutex.Lock()
+	active := m.txState == txActiveCC1200
+	m.mutex.Unlock()
+	if !active {
+		return
+	}
+	// The stall is being dealt with: keep the safety timeout for a write
+	// that hangs, not for this.
+	m.txTimer.Reset(txTimeout)
+	log.Printf("[INFO] CC1200 stream %04x stopped after frame %04x without a last frame; ending it with an EOT",
+		m.txStreamID, m.txLastFN&0x7fff)
+	_, err := m.writeSymbols(m17.AppendEOT(nil))
+	if err == nil {
+		err = m.flushTXData()
+	}
+	if err != nil {
+		log.Printf("[WARN] CC1200 EOT after stalled stream: %v", err)
+	} else {
+		// Stay on until what the modem has buffered, the EOT last, has gone
+		// out, as TransmitPacket does.
+		wait := time.Until(m.txDrained.Add(packetEndMargin))
+		m.txTimer.Reset(wait + txTimeout)
+		time.Sleep(wait)
+	}
+	m.stopTX()
+	m.Start()
 }
 
 func (m *CC1200) startTX() error {
@@ -664,6 +733,9 @@ func (m *CC1200) stopTX() {
 	m.mutex.Unlock()
 	// log.Printf("[DEBUG] stopTX() txTimer.Stop")
 	m.txTimer.Stop()
+	if m.txStallTimer != nil {
+		m.txStallTimer.Stop()
+	}
 }
 
 func (m *CC1200) setTXFreq(freq uint32) error {
@@ -858,6 +930,12 @@ func (m *CC1200) writeTXBlock(buf []byte) error {
 	if resp != cc1200ErrOK {
 		return fmt.Errorf("writeSymbols response: %x", resp)
 	}
+	// The block plays out after those already buffered, or now if the
+	// buffer has run dry.
+	if now := time.Now(); m.txDrained.Before(now) {
+		m.txDrained = now
+	}
+	m.txDrained = m.txDrained.Add(m17.FrameTime)
 	return nil
 }
 

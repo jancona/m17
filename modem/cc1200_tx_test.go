@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"log"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -103,8 +106,11 @@ func newFakeCC1200(t *testing.T) (*CC1200, *fakeHAT) {
 		cmdSource:  replies,
 		lastTXData: time.Now(),
 	}
-	m.txTimer = time.AfterFunc(time.Hour, func() {})
-	t.Cleanup(func() { m.txTimer.Stop() })
+	m.initTX()
+	t.Cleanup(func() {
+		m.txTimer.Stop()
+		m.txStallTimer.Stop()
+	})
 	return m, hat
 }
 
@@ -240,4 +246,113 @@ func TestCC1200TransmitAfterCutOff(t *testing.T) {
 		t.Errorf("TransmitPacket: %v", err)
 	}
 	hat.check(t, want, 2)
+}
+
+// lockedLog is a log destination that timer goroutines can write to.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func captureLog(t *testing.T) *lockedLog {
+	t.Helper()
+	l := &lockedLog{}
+	log.SetOutput(l)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return l
+}
+
+// waitTXStops waits for the HAT to have been told to stop transmitting n
+// times, and fails if it isn't within d.
+func (f *fakeHAT) waitTXStops(t *testing.T, n int, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for {
+		f.mu.Lock()
+		stops := f.stops
+		f.mu.Unlock()
+		if stops >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TX stopped %d times after %v, want %d", stops, d, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A reflector stream whose frames stop without a last frame must end with an
+// EOT once txStallCC1200 has passed, and stay on until the EOT is on the air,
+// not run on until the safety timeout switches TX off with nothing to tell
+// receivers that the call has ended.
+func TestCC1200StalledStreamEndsWithEOT(t *testing.T) {
+	logged := captureLog(t)
+	sds := testStream(t, 5)
+	bursts, err := streamBursts(sds[:3])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := modulateBursts(append(bursts, m17.AppendEOT(nil)))
+
+	m, hat := newFakeCC1200(t)
+	sendPaced(t, m, sds[:3])
+	start := time.Now()
+	hat.waitTXStops(t, 1, txStallCC1200+fakeHATBlocks*m17.FrameTime+time.Second)
+	if took := time.Since(start); took < txStallCC1200 {
+		t.Errorf("stream ended %v after its last frame, before txStallCC1200 (%v)", took, txStallCC1200)
+	}
+	hat.check(t, want, 1)
+	if !strings.Contains(logged.String(), "stream 1234 stopped after frame 0002") {
+		t.Errorf("no log of the stall in:\n%s", logged)
+	}
+
+	// The safety timeout must not fire as well: the stall was handled.
+	time.Sleep(txTimeout)
+	if strings.Contains(logged.String(), "TX timeout") {
+		t.Errorf("safety timeout fired after the stalled stream was ended:\n%s", logged)
+	}
+
+	// Frames that come after all make a fresh transmission: preamble, LSF
+	// and frames, ended by the last one.
+	m.txMod.Reset()
+	rest, err := StreamBaseband(sds[3:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	hat.mu.Lock()
+	hat.samples = nil
+	hat.mu.Unlock()
+	sendPaced(t, m, sds[3:])
+	hat.check(t, rest, 2)
+}
+
+// A frame that comes late, but within txStallCC1200, continues the stream.
+func TestCC1200LateFrameContinuesStream(t *testing.T) {
+	logged := captureLog(t)
+	sds := testStream(t, 3)
+	want, err := StreamBaseband(sds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, hat := newFakeCC1200(t)
+	sendPaced(t, m, sds[:1])
+	time.Sleep(txStallCC1200 * 3 / 4)
+	sendPaced(t, m, sds[1:])
+	hat.check(t, want, 1)
+	time.Sleep(txStallCC1200)
+	if s := logged.String(); strings.Contains(s, "stopped after frame") || strings.Contains(s, "TX timeout") {
+		t.Errorf("stream ended early:\n%s", s)
+	}
 }
