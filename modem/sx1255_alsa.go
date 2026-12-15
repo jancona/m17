@@ -106,6 +106,16 @@ func logALSADevice(kind string, dev *alsa.Device, bufSize, periodSize int) {
 		kind, dev.Path, bf.Channels, bf.SampleFormat, bufSize, periodSize, bf.Rate, rateNote)
 }
 
+// pcmPlayback is the part of an ALSA playback device that the transmitter uses.
+// It is an *alsa.Device, but for tests.
+type pcmPlayback interface {
+	Write(buf []byte, frames int) error
+	Drain() error
+	Drop() error
+	Prepare() error
+	Close()
+}
+
 // recoverALSA returns a device to the PREPARED state after an xrun.
 //
 // Device.Prepare() issues SNDRV_PCM_IOCTL_HW_PARAMS first, and the kernel only
@@ -113,7 +123,10 @@ func logALSADevice(kind string, dev *alsa.Device, bufSize, periodSize int) {
 // ("file descriptor in bad state"). Drop() moves the stream to SETUP from any
 // running or errored state, after which Prepare() is legal. Calling Prepare()
 // alone can therefore never recover a stream that has actually xrun.
-func recoverALSA(dev *alsa.Device) error {
+func recoverALSA(dev interface {
+	Drop() error
+	Prepare() error
+}) error {
 	if err := dev.Drop(); err != nil {
 		return fmt.Errorf("ALSA drop: %w", err)
 	}

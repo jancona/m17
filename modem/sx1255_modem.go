@@ -26,6 +26,15 @@ const (
 // sent within this duration. Must be longer than the Drain + TX tail time.
 const txTimeoutSX1255 = endTXWait + 2*m17.FrameTime
 
+// txStallSX1255 is how long a voice stream may go without a frame before the
+// transmission is ended with an EOT. A reflector stream whose last frame never
+// comes would otherwise keep the PA on, with the playback buffer (131 ms)
+// run dry, until the safety timeout switched it off with no EOT for receivers.
+// It is longer than the buffer, so a frame that comes late but within it still
+// continues the stream (recovering the playback device), and shorter than
+// txTimeoutSX1255, which stays for a transmission that is truly stuck.
+const txStallSX1255 = 6 * m17.FrameTime
+
 // txTailSX1255 is how long TX stays on after the playback buffer has drained.
 const txTailSX1255 = 2 * m17.FrameTime
 
@@ -88,6 +97,13 @@ const sampleRateSX1255 = 125000
 // Expected chip version
 const expectedVersionSX1255 = 0x11
 
+// sx1255Regs is the SX1255's register interface: a *spiDevice, but for tests.
+type sx1255Regs interface {
+	writeReg(addr, val byte) error
+	readReg(addr byte) (byte, error)
+	close() error
+}
+
 // SX1255 implements the Modem interface for the SX1255 RF transceiver HAT.
 // Unlike MMDVM and CC1200 modems which have on-board microcontrollers, the SX1255
 // is a raw IQ analog front-end — all baseband DSP is performed in software.
@@ -96,7 +112,7 @@ const expectedVersionSX1255 = 0x11
 // In simplex the receiver is on the transmit frequency and decodes our own
 // transmission, so captured samples are discarded while TX is on.
 type SX1255 struct {
-	spi      *spiDevice
+	spi      sx1255Regs
 	resetPin gpioLine
 
 	// captDev is swapped out by captureLoop when it has to reopen a wedged
@@ -104,7 +120,7 @@ type SX1255 struct {
 	captMutex sync.Mutex
 	captDev   *alsa.Device
 
-	playDev   *alsa.Device
+	playDev   pcmPlayback
 	rxSamples *rxQueue[byte] // raw IQ, as read from ALSA
 	frameSink func(typ uint16, softBits []m17.SoftBit)
 
@@ -114,8 +130,14 @@ type SX1255 struct {
 	txState int         // txIdleSX1255, txPacketSX1255 or txStreamSX1255  (protected by mutexs above)
 	txTimer *time.Timer // safety timeout to disable TX PA
 
-	txStreamID uint16      // stream being transmitted; only TransmitVoiceStream uses it
-	txLICH     lichCounter // its LICH_CNT; only TransmitVoiceStream uses it
+	// txStreamMutex serializes TransmitVoiceStream and endStalledStream, and
+	// guards the fields below it.
+	txStreamMutex sync.Mutex
+	txStreamID    uint16      // stream being transmitted
+	txLICH        lichCounter // its LICH_CNT
+	txLastFN      uint16      // frame number of its last frame written
+	txLastFrame   time.Time   // when that frame was written
+	txStallTimer  *time.Timer // ends the stream if no frame follows; see txStallSX1255
 
 	// duplex leaves RX running during TX. Without it, captureLoop drops
 	// samples taken before rxMutedUntil (Unix nanoseconds): startTX sets it to
@@ -193,10 +215,11 @@ func NewSX1255(
 
 	// Open SPI
 	var err error
-	m.spi, err = openSPI(spiPath)
+	spi, err := openSPI(spiPath)
 	if err != nil {
 		return nil, fmt.Errorf("SX1255 open SPI: %w", err)
 	}
+	m.spi = spi
 
 	// Setup GPIO
 	err = m.gpioSetup(gpioChip, resetPin)
@@ -252,7 +275,14 @@ func NewSX1255(
 		return nil, fmt.Errorf("SX1255 ALSA playback: %w", err)
 	}
 
-	// Initialize TX DSP pipeline state
+	m.initTX()
+
+	log.Printf("[INFO] SX1255 modem initialized: RX=%d Hz, TX=%d Hz, ALSA Capture=%s, ALSA Playback=%s", rxFrequency, txFrequency, alsaCapture, alsaPlayback)
+	return m, nil
+}
+
+// initTX sets up the TX DSP pipeline and the transmit timers.
+func (m *SX1255) initTX() {
 	m.txMod = NewBasebandModulator()
 	m.txResampler = NewRationalResampler(125, 24) // 24 kSa/s → 125 kSa/s
 	m.txFMMod = NewBatchFMModulator(float64(sampleRateSX1255))
@@ -263,9 +293,8 @@ func NewSX1255(
 		m.stopTX()
 	})
 	m.txTimer.Stop() // don't start until we actually TX
-
-	log.Printf("[INFO] SX1255 modem initialized: RX=%d Hz, TX=%d Hz, ALSA Capture=%s, ALSA Playback=%s", rxFrequency, txFrequency, alsaCapture, alsaPlayback)
-	return m, nil
+	m.txStallTimer = time.AfterFunc(txStallSX1255, m.endStalledStream)
+	m.txStallTimer.Stop()
 }
 
 // configure resets the SX1255 and applies the full register configuration:
@@ -367,6 +396,9 @@ func (m *SX1255) Close() error {
 	m.sx1255EnableTX(false)
 	if m.txTimer != nil {
 		m.txTimer.Stop()
+	}
+	if m.txStallTimer != nil {
+		m.txStallTimer.Stop()
 	}
 	if dev := m.captureDevice(); dev != nil {
 		dev.Close()
@@ -476,6 +508,9 @@ func (m *SX1255) stopTX() {
 	if m.txTimer != nil {
 		m.txTimer.Stop()
 	}
+	if m.txStallTimer != nil {
+		m.txStallTimer.Stop()
+	}
 }
 
 // unmuteRX lets a simplex receiver hear again once the holdoff has passed.
@@ -517,6 +552,8 @@ func (m *SX1255) TransmitPacket(p m17.Packet) error {
 
 // TransmitVoiceStream sends a voice stream frame over RF.
 func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
+	m.txStreamMutex.Lock()
+	defer m.txStreamMutex.Unlock()
 	firstFrame, err := m.startTX(txStreamSX1255)
 	if err != nil {
 		return err
@@ -558,7 +595,43 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	if sd.LastFrame {
 		log.Printf("[DEBUG] SX1255 Finished TransmitVoiceStream")
 		m.stopTX()
+		return nil
 	}
-
+	m.txLastFN = sd.FrameNumber
+	m.txLastFrame = time.Now()
+	if m.txStallTimer != nil {
+		m.txStallTimer.Reset(txStallSX1255)
+	}
 	return nil
+}
+
+// endStalledStream ends a voice stream whose frames have stopped coming
+// without a last frame, as a reflector stream does when its last packet is
+// lost or the sender never sends one. It sends an EOT so that receivers
+// end the call, and switches the PA off. A frame that comes later starts a
+// fresh transmission, with preamble and LSF.
+func (m *SX1255) endStalledStream() {
+	m.txStreamMutex.Lock()
+	defer m.txStreamMutex.Unlock()
+	if time.Since(m.txLastFrame) < txStallSX1255 {
+		// A frame came while this waited for the lock, and reset the timer.
+		return
+	}
+	m.txMutex.Lock()
+	streaming := m.txState == txStreamSX1255
+	m.txMutex.Unlock()
+	if !streaming {
+		return
+	}
+	log.Printf("[INFO] SX1255 stream %04x stopped after frame %04x without a last frame; ending it with an EOT",
+		m.txStreamID, m.txLastFN&0x7fff)
+	// The playback buffer ran dry before the stall was noticed, so the device
+	// has underrun. Restart it before writing, rather than have the write fail
+	// and recover with a warning.
+	if err := recoverALSA(m.playDev); err != nil {
+		log.Printf("[WARN] SX1255 ALSA playback recovery before EOT failed: %v", err)
+	} else if err := m.sx1255WriteBursts([][]m17.Symbol{m17.AppendEOT(nil)}, false); err != nil {
+		log.Printf("[WARN] SX1255 EOT after stalled stream: %v", err)
+	}
+	m.stopTX()
 }
