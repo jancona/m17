@@ -557,3 +557,34 @@ func TestNoAnswerEvent(t *testing.T) {
 		t.Errorf("events %v, want [NoAnswer Connect]", got)
 	}
 }
+
+// TestClientRelinksAfterPingTimeout: a reflector that accepts the link but
+// never PINGs is taken as lost when the ping timer runs out, and linked to
+// again. The ping timer's reconnect runs alongside handle, and with no
+// PINGs coming it fires again while the first reconnect is still waiting,
+// so under -race this fails if the link state is shared without a lock.
+func TestClientRelinksAfterPingTimeout(t *testing.T) {
+	oldPing := pingTimeout
+	pingTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { pingTimeout = oldPing })
+	refl, clients := fakeReflector(t)
+
+	events := make(chan string, 64)
+	c, err := NewClient("M17-M17", "127.0.0.1", uint(refl.LocalAddr().(*net.UDPAddr).Port), "Z", "N1ADJ G",
+		func(event, _ string, _ byte) { events <- event }, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	waitEvent(t, events, EventConnect)
+	waitEvent(t, events, EventDisconnect)
+	waitEvent(t, events, EventConnect)
+	waitEvent(t, events, EventDisconnect)
+	waitEvent(t, events, EventConnect)
+	if n := len(clients); n < 2 {
+		t.Errorf("%d CONNs seen by the reflector, want at least 2", n)
+	}
+}
