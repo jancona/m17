@@ -21,7 +21,8 @@ type Module interface {
 type Server struct {
 	Name          string
 	InterfaceAddr string
-	conn          *net.UDPConn
+	conn          *net.UDPConn // set by Start; guarded by mutex for Close
+	closed        bool         // Close was called; guarded by mutex
 	modules       map[byte]Module
 	running       bool
 	mutex         sync.Mutex
@@ -57,11 +58,19 @@ func (s *Server) Start() error {
 		return err
 	}
 
-	s.conn, err = net.ListenUDP("udp", udpAddr)
+	conn, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
 		log.Printf("[ERROR] Failed to listen on %v", udpAddr)
 		return err
 	}
+	s.mutex.Lock()
+	if s.closed {
+		// Close ran before the socket was open.
+		s.mutex.Unlock()
+		return conn.Close()
+	}
+	s.conn = conn
+	s.mutex.Unlock()
 	log.Printf("[INFO] Listening on: %s", s.InterfaceAddr)
 
 	s.handle()
@@ -188,7 +197,13 @@ func (s *Server) handle() {
 }
 
 func (s *Server) Close() {
-	s.conn.Close()
+	s.mutex.Lock()
+	s.closed = true
+	conn := s.conn
+	s.mutex.Unlock()
+	if conn != nil {
+		conn.Close()
+	}
 }
 
 func (s *Server) recvConnect(buf []byte, addr *net.UDPAddr, listenOnly bool) {

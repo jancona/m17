@@ -79,3 +79,17 @@ func TestServerClientMapConcurrency(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// TestServerCloseBeforeStart: a Server closed before Start has opened its
+// socket doesn't panic, and Start then returns instead of serving.
+func TestServerCloseBeforeStart(t *testing.T) {
+	s := NewServer("TEST", "127.0.0.1:0", nil)
+	s.Close()
+	done := make(chan error, 1)
+	go func() { done <- s.Start() }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start served after Close")
+	}
+}

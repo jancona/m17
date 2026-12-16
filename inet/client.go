@@ -99,7 +99,7 @@ type Client struct {
 	retryCount      int
 	packetHandler   func(m17.Packet) error
 	streamHandler   func(m17.StreamDatagram) error
-	running         bool
+	running         atomic.Bool // handle is reading the socket
 	events          EventFunc
 
 	// ProbeReflector, set before Connect, makes the client find out on
@@ -165,7 +165,7 @@ func NewClient(name string, server string, port uint, module string, callsign st
 			for !r.connected && r.retryCount < maxRetries && !r.closed.Load() {
 				// Close connection before retrying
 				r.closeConn()
-				for r.running {
+				for r.running.Load() {
 					log.Printf("[DEBUG] Waiting for handler to stop...")
 					time.Sleep(10 * time.Second)
 				}
@@ -283,7 +283,7 @@ func (r *Client) closeConn() error {
 func (r *Client) Close() error {
 	log.Print("[DEBUG] Client.Close()")
 	r.closed.Store(true)
-	r.running = false
+	r.running.Store(false)
 	r.pingTimer.Stop()
 	r.stopProbe()
 	r.sendDISC()
@@ -292,7 +292,7 @@ func (r *Client) Close() error {
 }
 
 func (r *Client) handle(conn *net.UDPConn) {
-	r.running = true
+	r.running.Store(true)
 	connGap := connRetryInterval // wait before resending an unanswered CONN
 	unanswered := 0              // CONNs in a row with no reply
 	for r.connected || r.connecting {
@@ -325,7 +325,7 @@ func (r *Client) handle(conn *net.UDPConn) {
 				continue
 			case errors.Is(err, net.ErrClosed):
 				log.Printf("[DEBUG] Client.Handle(): connection closed")
-				r.running = false
+				r.running.Store(false)
 			default:
 				// A UDP socket reports "connection refused" when nothing
 				// was listening for an earlier datagram. Keep going: the
@@ -411,7 +411,7 @@ func (r *Client) handle(conn *net.UDPConn) {
 			}
 		}
 	}
-	r.running = false
+	r.running.Store(false)
 }
 
 // Legacy reports whether the reflector is a legacy one (all urfd, and mrefd
