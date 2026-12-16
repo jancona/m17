@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -175,5 +176,25 @@ func TestModemReceiveQuietOnClose(t *testing.T) {
 	waitReceive(t, done, time.Second)
 	if opened {
 		t.Error("the port was reopened after Close()")
+	}
+}
+
+// TestReadErrorQuietOnClose: a read cut short because Close() closed the
+// port is expected and logs nothing, while one on a port that fails by
+// itself, as when the modem is unplugged, is still logged.
+func TestReadErrorQuietOnClose(t *testing.T) {
+	for _, closing := range []bool{true, false} {
+		p := &fakeModemPort{}
+		p.fail(errors.New("Port has been closed"))
+		m, _ := newReconnectTestModem(p)
+		m.setExit(closing)
+		logged := captureLog(t)
+		if _, _, err := m.getResponse(); err == nil {
+			t.Fatalf("closing=%v: getResponse returned no error", closing)
+		}
+		gotLog := strings.Contains(logged.String(), "[ERROR]")
+		if gotLog == closing {
+			t.Errorf("closing=%v: logged an error: %v, want %v", closing, gotLog, !closing)
+		}
 	}
 }

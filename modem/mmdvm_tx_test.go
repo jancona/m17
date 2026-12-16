@@ -235,3 +235,50 @@ func TestPreambleBytes(t *testing.T) {
 		t.Errorf("0x77 bytes give symbols %v, want %v", got, want)
 	}
 }
+
+// TestSendAfterClose: a reflector frame that reaches the transmit path
+// after Close() is dropped rather than panicking with a send on a closed
+// channel, and modemSend stops without writing anything to the closing
+// port.
+func TestSendAfterClose(t *testing.T) {
+	var mu sync.Mutex
+	var writes [][]byte
+	p := &fakeModemPort{}
+	p.onWrite = func(b []byte) {
+		mu.Lock()
+		writes = append(writes, b)
+		mu.Unlock()
+	}
+	m := &MMDVM{port: p, sendCmds: make(chan []byte, 10), space: 10}
+	done := make(chan struct{})
+	go func() { m.modemSend(); close(done) }()
+
+	m.writeEOT()
+	deadline := time.Now().Add(time.Second)
+	for len(m.sendCmds) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	mu.Lock()
+	sent := len(writes)
+	mu.Unlock()
+
+	if err := m.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	m.writeEOT() // panicked before the fix
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("modemSend still running a second after Close()")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if sent != 1 || len(writes) != 1 {
+		t.Errorf("wrote %d frames before Close() and %d in all, want 1 and 1", sent, len(writes))
+	}
+	for _, w := range writes {
+		if w == nil {
+			t.Error("modemSend wrote a nil frame")
+		}
+	}
+}

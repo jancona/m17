@@ -487,13 +487,27 @@ func (m *MMDVM) modemReceive() {
 
 func (m *MMDVM) modemSend() {
 	log.Printf("[DEBUG] modemSend starting")
+	// Close() leaves sendCmds open, since a transmit call can still be
+	// queuing a frame when it runs; the loop wakes now and then to see
+	// whether it has.
+	idle := time.NewTimer(mmdvmSendIdle)
+	defer idle.Stop()
 	for !m.isExit() {
 		if m.getSpace() > 1 {
-			_, err := m.getPort().Write(<-m.sendCmds)
-			if err != nil {
-				log.Printf("[WARN] modemSend: Error writing to modem: %v", err)
+			idle.Reset(mmdvmSendIdle)
+			select {
+			case cmd := <-m.sendCmds:
+				if m.isExit() {
+					// The port is closing: drop the frame.
+					continue
+				}
+				_, err := m.getPort().Write(cmd)
+				if err != nil && !m.isExit() {
+					log.Printf("[WARN] modemSend: Error writing to modem: %v", err)
+				}
+				m.decrementSpace()
+			case <-idle.C:
 			}
-			m.decrementSpace()
 		} else {
 			// Wait for a status reply to report space; spinning here
 			// used a whole core whenever the modem's buffer was full.
@@ -988,6 +1002,19 @@ const mmdvmReadTimeout = 20 * time.Millisecond
 // while it is full: a fraction of the 40 ms M17 frame time.
 const mmdvmSpacePoll = 5 * time.Millisecond
 
+// mmdvmSendIdle is how long modemSend waits for a frame to send before it
+// checks whether Close() has been called.
+const mmdvmSendIdle = 100 * time.Millisecond
+
+// logReadError logs a failed read from the port, unless Close() closed the
+// port: then the error is expected.
+func (m *MMDVM) logReadError(state string, err error) {
+	if m.isExit() {
+		return
+	}
+	log.Printf("[ERROR] %s read error: %v", state, err)
+}
+
 func (m *MMDVM) getResponse() (byte, []byte, error) {
 	var n int
 	var err error
@@ -1004,7 +1031,7 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 		offset = 0
 		n, err = m.getPort().Read(buffer[offset : offset+1])
 		if err != nil {
-			log.Printf("[ERROR] mmdvmSerialStateStart read error: %v", err)
+			m.logReadError("mmdvmSerialStateStart", err)
 			return responseType, nil, fmt.Errorf("mmdvmSerialStateStart read: %w", err)
 		} else if n == 0 {
 			return responseType, nil, ErrMMDVMReadTimeout
@@ -1022,7 +1049,7 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 	if state == mmdvmSerialStateLength1 {
 		n, err = m.getPort().Read(buffer[offset : offset+1])
 		if err != nil {
-			log.Printf("[ERROR] mmdvmSerialStateLength1 read error: %v", err)
+			m.logReadError("mmdvmSerialStateLength1", err)
 			state = mmdvmSerialStateStart
 			return responseType, nil, fmt.Errorf("mmdvmSerialStateLength1 read: %w", err)
 		} else if n == 0 {
@@ -1042,7 +1069,7 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 	if state == mmdvmSerialStateLength2 {
 		n, err = m.getPort().Read(buffer[offset : offset+1])
 		if err != nil {
-			log.Printf("[ERROR] mmdvmSerialStateLength2 read error: %v", err)
+			m.logReadError("mmdvmSerialStateLength2", err)
 			state = mmdvmSerialStateStart
 			return responseType, nil, fmt.Errorf("mmdvmSerialStateLength2 read: %w", err)
 		} else if n == 0 {
@@ -1057,7 +1084,7 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 	if state == mmdvmSerialStateType {
 		n, err = m.getPort().Read(buffer[offset : offset+1])
 		if err != nil {
-			log.Printf("[ERROR] mmdvmSerialStateType read error: %v", err)
+			m.logReadError("mmdvmSerialStateType", err)
 			state = mmdvmSerialStateStart
 			return responseType, nil, fmt.Errorf("mmdvmSerialStateType read: %w", err)
 		} else if n == 0 {
@@ -1075,7 +1102,7 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 		for start := offset; start < length; start += n {
 			n, err = m.getPort().Read(buffer[start:length])
 			if err != nil {
-				log.Printf("[ERROR] mmdvmSerialStateData read error: %v", err)
+				m.logReadError("mmdvmSerialStateData", err)
 				state = mmdvmSerialStateStart
 				return responseType, nil, fmt.Errorf("mmdvmSerialStateData read: %w", err)
 			} else if n == 0 {
@@ -1103,7 +1130,9 @@ func (m *MMDVM) Reset() error {
 func (m *MMDVM) Close() error {
 	log.Print("[DEBUG] modem Close()")
 	m.setExit(true)
-	close(m.sendCmds)
+	// sendCmds stays open: a reflector frame can still be on its way
+	// through the transmit path, and a send on a closed channel panics.
+	// modemSend stops on the exit flag.
 	return m.getPort().Close()
 }
 
@@ -1286,6 +1315,10 @@ func (m *MMDVM) writeEOT() {
 func (m *MMDVM) sendToModem(cmd []byte) {
 	if m.isGone() {
 		// Dropped: by the time the modem is back this is old news.
+		return
+	}
+	if m.isExit() {
+		// Dropped: the modem is closing.
 		return
 	}
 	select {
