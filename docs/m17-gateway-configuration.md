@@ -133,7 +133,7 @@ All optional. The defaults suit the SX1255 HAT on a Raspberry Pi with the `m17-s
 |---|---|---|---|
 | `SPIDevice` | `/dev/spidev0.0` | A spidev device | The chip's control interface. |
 | `GPIOChip` | `gpiochip0` | A GPIO chip name | The chip that `ResetPin` is on. |
-| `ResetPin` | `22` | GPIO line number | The SX1255's reset line. |
+| `ResetPin` | `25` | GPIO line number | The SX1255's reset line. |
 | `ALSACaptureDevice` | empty: automatic | `hw:CARD,DEVICE` (e.g. `hw:1,0`), a device node (e.g. `/dev/snd/pcmC1D0c`) or an exact device name | Where received I/Q samples come from. Automatic picks the first I2S capture device. Card numbers can change between boots; device names don't. |
 | `ALSAPlaybackDevice` | empty: automatic | As above, e.g. `/dev/snd/pcmC1D1p` | Where transmitted I/Q samples go. Automatic uses the capture device's card, so HDMI audio is never picked. |
 | `LNAGain` | `24` | dB: `0`, `12`, `24`, `36`, `42` or `48`. Others snap to the nearest, with a warning | Receive low-noise amplifier gain. There's no AGC, so this is a compromise: too little and weak signals are lost in the noise; too much and strong ones overload the front end. Both show as a rising bit error rate, logged at the end of each received stream. A 1 W handheld a few metres away has overloaded the receiver at 36 dB and above. |
