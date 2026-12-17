@@ -182,7 +182,7 @@ func NewSX1255(
 ) (*SX1255, error) {
 	spiPath := modemCfg.Key("SPIDevice").MustString("/dev/spidev0.0")
 	gpioChip := modemCfg.Key("GPIOChip").MustString("gpiochip0")
-	resetPin := modemCfg.Key("ResetPin").MustInt(22)
+	resetPin := modemCfg.Key("ResetPin").MustInt(25)
 	alsaCapture := modemCfg.Key("ALSACaptureDevice").MustString("")
 	alsaPlayback := modemCfg.Key("ALSAPlaybackDevice").MustString("")
 	lnaGain := modemCfg.Key("LNAGain").MustUint(24)
