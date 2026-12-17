@@ -1,10 +1,14 @@
 ; Every setting is described in docs/m17-gateway-configuration.md
 ; (https://github.com/jancona/m17/blob/master/docs/m17-gateway-configuration.md)
+;
+; A line like ";TXDelay=100" is a setting left at its default, shown with the
+; default's value. Remove the ";" and change the value to set it. A setting
+; left commented out follows the default, even if a later release changes it.
 [General]
 ; Example: N1ADJ or N1ADJ G
 Callsign=CALLSIGN_PLACEHOLDER
 DashboardLog=/opt/m17/m17-gateway/dashboard.log
-AudioDir=audio/
+;AudioDir=audio/
 
 [Radio]
 ; Hertz. The range depends on the modem: the CC1200 HAT 420-450 MHz, the
@@ -23,9 +27,8 @@ Duplex=false
 ; Before sending a packet (SMS), wait until nothing has been received for
 ; RXHoldoff, so a packet never starts while a radio is still transmitting,
 ; and at least PacketGap after the gateway's own last packet or voice.
-; Defaults 500ms and 250ms.
-RXHoldoff=500ms
-PacketGap=250ms
+;RXHoldoff=500ms
+;PacketGap=250ms
 
 [Reflector]
 HostFile=/opt/m17/m17-gateway/M17Hosts.txt
@@ -44,17 +47,17 @@ Level=DEBUG
 ; Publish status over MQTT, in MMDVMHost's format (see
 ; docs/mqtt-design.md): events on <Name>/json, log lines on <Name>/log.
 ; Independent of DashboardLog.
-Enable=false
-Host=127.0.0.1
-Port=1883
-Auth=false
-Username=
-Password=
+;Enable=false
+;Host=127.0.0.1
+;Port=1883
+;Auth=false
+;Username=
+;Password=
 ; Seconds
-Keepalive=60
-Name=m17-gateway
+;Keepalive=60
+;Name=m17-gateway
 ; Lowest log level sent to <Name>/log: NONE, ERROR, WARN, INFO or DEBUG
-LogLevel=INFO
+;LogLevel=INFO
 
 [Modem]
 ; Change Type to mmdvm or sx1255 for MMDVM or SX1255 hardware
@@ -65,26 +68,29 @@ Speed=460800
 ; CC1200-specific
 NRSTPin=21
 Boot0Pin=20
-ZMQPort=0
+;ZMQPort=0
 ; MMDVM-specific
 Protocol=uart
-RXInvert=false
-TXInvert=true
-PTTInvert=false
-Debug=false
+;RXInvert=false
+;TXInvert=true
+;PTTInvert=false
+;Debug=false
 ; TXDCOffset and RXDCOffset: -128 to 127
-TXDCOffset=0
-TXDelay=100
-RXLevel=50
-RXDCOffset=0
-TXLevel=50
-TXHang=5
+;TXDCOffset=0
+;TXDelay=100
+;RXLevel=50
+;RXDCOffset=0
+;TXLevel=50
+;TXHang=5
 ; MMDVM_HS transmit power, 0-100 percent (repeater boards ignore it)
-RFLevel=100
+;RFLevel=100
 ; SX1255-specific
-SPIDevice = /dev/spidev0.0
-GPIOChip = gpiochip0
-ResetPin = 25
+;SPIDevice = /dev/spidev0.0
+;GPIOChip = gpiochip0
+; ResetPin is a GPIO line number on GPIOChip, not a header pin number. On a
+; Raspberry Pi that's the BCM number: the HAT's reset is on header pin 22,
+; which is GPIO25. Only change it for another board or your own wiring.
+;ResetPin = 25
 ; ALSA devices. Leave blank to use the SX1255's sound card automatically:
 ; capture is the first I2S device, and playback is taken from the same card,
 ; so HDMI audio is never picked. To choose a device, give one of:
@@ -92,8 +98,8 @@ ResetPin = 25
 ;   a device node path    e.g. /dev/snd/pcmC1D0c (capture) or pcmC1D1p (playback)
 ;   the exact device name, e.g. 3f203000.i2s-dir-hifi dir-hifi-0
 ; Card numbers can change between boots; device names don't.
-ALSACaptureDevice = 
-ALSAPlaybackDevice = 
+;ALSACaptureDevice =
+;ALSAPlaybackDevice =
 ; RX LNA gain. The SX1255 supports only these six settings, in uneven steps:
 ; 0, 12, 24, 36, 42 or 48 dB. Anything else is snapped to the nearest and logged.
 ;
@@ -105,23 +111,23 @@ ALSAPlaybackDevice =
 ; 24 dB suits a typical hotspot: a handheld at 1 W a few metres away has been
 ; measured to overload at 36 dB and above, while a weaker or more distant signal
 ; needs more than 0 dB to be heard at all. Tune by watching the BER figures.
-LNAGain = 24
+;LNAGain = 24
 ; RX PGA gain (0-30 dB in 2 dB steps).
-PGAGain = 0
+;PGAGain = 0
 ; TX DAC gain (0, -3, -6, or -9 dB), where 0 is full scale.
 ; NOTE: releases before this one had this setting inverted, so a configured 0
 ; produced -9 dB and -9 produced 0 dB. If you tuned DACGain against an older
 ; build, negate it to keep the same transmit level.
-DACGain = -3
+;DACGain = -3
 ; TX mixer gain (-37.5 to -7.5 dB in 2 dB steps)
 ; DACGain and MixerGain together set the SX1255's transmit level ([Radio]
 ; Power isn't used). Both are relative to the chip's full scale, not dBm at
 ; the antenna.
-MixerGain = -12
+;MixerGain = -12
 ; Diagnostics: dump raw received IQ to a file for off-line analysis, then stop.
 ; ALSA hw devices are exclusive, so arecord cannot read the SX1255 while the
 ; gateway is running -- this is the way to capture what the gateway itself sees.
 ; The format is raw interleaved stereo S32_LE at 125000 Sa/s (left=I, right=Q).
 ; Leave blank to disable. Writes ~1 MB/s, so mind the card space.
-RawIQCapture =
-RawIQSeconds = 20
+;RawIQCapture =
+;RawIQSeconds = 20

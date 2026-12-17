@@ -1,6 +1,6 @@
 # m17-gateway configuration reference
 
-m17-gateway reads one ini file, given with `-config`. The default is `./gateway.ini`; the packages install `/etc/m17-gateway.ini`. [`m17-gateway.ini.sample`](../cmd/m17-gateway/packaging/m17-gateway.ini.sample) is a starting point.
+m17-gateway reads one ini file, given with `-config`. The default is `./gateway.ini`; the packages install `/etc/m17-gateway.ini`. [`m17-gateway.ini.sample`](../cmd/m17-gateway/packaging/m17-gateway.ini.sample) is a starting point. It sets the required keys and shows each optional key commented out with its default value, as in `;TXDelay=100`; a key left commented out follows the default, even if a later release changes it.
 
 This page lists every key the gateway reads, what it does, which modems use it, and what values it accepts. It describes m17-gateway as of the release after 0.9.6.
 
@@ -133,7 +133,7 @@ All optional. The defaults suit the SX1255 HAT on a Raspberry Pi with the `m17-s
 |---|---|---|---|
 | `SPIDevice` | `/dev/spidev0.0` | A spidev device | The chip's control interface. |
 | `GPIOChip` | `gpiochip0` | A GPIO chip name | The chip that `ResetPin` is on. |
-| `ResetPin` | `25` | GPIO line number | The SX1255's reset line. |
+| `ResetPin` | `25` | GPIO line number on `GPIOChip` (on a Raspberry Pi, the BCM number), not a header pin number | The SX1255's reset line. The HAT's reset is on header pin 22, which is GPIO25. Change it only for another board or your own wiring. |
 | `ALSACaptureDevice` | empty: automatic | `hw:CARD,DEVICE` (e.g. `hw:1,0`), a device node (e.g. `/dev/snd/pcmC1D0c`) or an exact device name | Where received I/Q samples come from. Automatic picks the first I2S capture device. Card numbers can change between boots; device names don't. |
 | `ALSAPlaybackDevice` | empty: automatic | As above, e.g. `/dev/snd/pcmC1D1p` | Where transmitted I/Q samples go. Automatic uses the capture device's card, so HDMI audio is never picked. |
 | `LNAGain` | `24` | dB: `0`, `12`, `24`, `36`, `42` or `48`. Others snap to the nearest, with a warning | Receive low-noise amplifier gain. There's no AGC, so this is a compromise: too little and weak signals are lost in the noise; too much and strong ones overload the front end. Both show as a rising bit error rate, logged at the end of each received stream. A 1 W handheld a few metres away has overloaded the receiver at 36 dB and above. |
