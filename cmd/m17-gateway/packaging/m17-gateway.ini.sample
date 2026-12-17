@@ -84,7 +84,7 @@ RFLevel=100
 ; SX1255-specific
 SPIDevice = /dev/spidev0.0
 GPIOChip = gpiochip0
-ResetPin = 22
+ResetPin = 25
 ; ALSA devices. Leave blank to use the SX1255's sound card automatically:
 ; capture is the first I2S device, and playback is taken from the same card,
 ; so HDMI audio is never picked. To choose a device, give one of:
