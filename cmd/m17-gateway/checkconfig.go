@@ -44,17 +44,21 @@ func checkConfig(iniFile string, w io.Writer) int {
 	// The reflector it links to at startup must be in a host file, or it
 	// won't start. (parseConfig has read the files, if it found no errors.)
 	sec := cfg.Section("Reflector")
-	if name := sec.Key("Name").String(); name != "" && status == 0 {
+	if status == 0 {
+		name := sec.Key("Name").String()
 		found := false
 		for _, key := range []string{"OverrideHostFile", "HostFile"} {
 			if path := sec.Key(key).String(); path != "" {
 				if hf, err := inet.NewHostfile(path); err == nil {
 					_, ok := hf.Hosts[name]
 					found = found || ok
+					for _, p := range hf.Problems {
+						fmt.Fprintf(w, "warning: %s\n", p)
+					}
 				}
 			}
 		}
-		if !found {
+		if name != "" && !found {
 			fmt.Fprintf(w, "error: reflector %s isn't in the host files, so the gateway won't start\n", name)
 			status = 1
 		}
