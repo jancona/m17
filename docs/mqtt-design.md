@@ -27,7 +27,7 @@ From M17-Project/MMDVMHost `master` (its `schema.json`, `MQTTConnection.cpp`, `L
     - `source` is `rf` or `network`.
     - The gateway's own transmissions (echo replies, info replies and spoken messages) are `network`, from the gateway's callsign. In an MMDVMHost hotspot the gateway program sends these to MMDVMHost like reflector traffic, and MMDVMHost reports them so. A reflector stream arriving during one ends its report first, so reported network voice never overlaps; one starting during a reflector stream isn't reported.
     - `action` is `start`, `late_entry`, `end`, `lost` or `rejected`.
-    - `duration` is in seconds: frames ÷ 25.
+    - `duration` is in seconds: frames ÷ 25. It counts from the first frame heard, and includes frames missed along the way.
     - `ber` is a percentage.
     - The end message repeats neither callsign: a consumer pairs it with the start.
   - `M17Packet` `{source, src_callsign, dst_callsign, protocol, length, text | data}`: `text` for SMS (protocol 5), otherwise `data` in hex.

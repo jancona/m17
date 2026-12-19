@@ -8,19 +8,45 @@ import (
 	"github.com/jancona/m17"
 )
 
-func TestStreamFrames(t *testing.T) {
+// frameRun is the frame numbers from first to last.
+func frameRun(first, last uint16) []uint16 {
+	var fns []uint16
+	for fn := first; fn <= last; fn++ {
+		fns = append(fns, fn)
+	}
+	return fns
+}
+
+func TestStreamLength(t *testing.T) {
 	for _, c := range []struct {
-		first, last uint16
-		want        int
+		name   string
+		frames []uint16
+		want   int
 	}{
-		{0, 0, 1},
-		{0, 2, 3},
-		{0x63f, 0x63f, 1},
-		{100, 102, 3},
-		{0x7ffe, 1, 4}, // wraps
+		{"no frames", nil, 0},
+		{"one frame", []uint16{0x63f}, 1},
+		{"from 0", []uint16{0, 1, 2}, 3},
+		{"late entry", []uint16{100, 101, 102}, 3},
+		{"wraps", []uint16{0x7ffe, 0x7fff, 0, 1}, 4},
+		{"last-frame flag is ignored", []uint16{0x7fff, 0 | 0x8000}, 2},
+		{"missed frames count", []uint16{10, 11, 15, 16}, 7},
+		{"missed frames across the wrap", []uint16{0x7ffe, 2}, 5},
+		{"a repeated frame counts once", []uint16{10, 11, 11, 12}, 3},
+		// As M17-KCW delivered them, 2026-12-19
+		{"frames out of order", []uint16{0xb5, 0xb7, 0xb8, 0xba, 0xbc, 0xbb, 0xbe, 0xb6, 0xb9, 0xbd, 0xbf}, 11},
+		{"out of order across the wrap", []uint16{0x7ffe, 0, 0x7fff, 1}, 4},
+		{"short, last frame numbered 0", []uint16{0, 1, 2, 0 | 0x8000}, 4},
+		{"restarts at 0", []uint16{200, 201, 0, 1, 2}, 5},
+		{"jumps ahead", []uint16{200, 201, 9000, 9001}, 4},
+		{"last frame numbered 0", append(frameRun(0, 99), 0|0x8000), 101},
+		{"sender counts modulo 2048", append(frameRun(0, 2047), frameRun(0, 99)...), 2148},
 	} {
-		if got := streamFrames(c.first, c.last); got != c.want {
-			t.Errorf("streamFrames(%#x, %#x) = %d, want %d", c.first, c.last, got, c.want)
+		var l streamLength
+		for _, fn := range c.frames {
+			l.add(fn)
+		}
+		if l.frames != c.want {
+			t.Errorf("%s: %d frames, want %d", c.name, l.frames, c.want)
 		}
 	}
 }
@@ -42,6 +68,10 @@ func TestNetStreamLength(t *testing.T) {
 		{"late entry", []uint16{0x63f | 0x8000}, "end network 1"},
 		{"late entry, several frames", []uint16{100, 101, 102 | 0x8000}, "end network 3"},
 		{"frame numbers wrap", []uint16{0x7ffe, 0x7fff, 0, 1 | 0x8000}, "end network 4"},
+		// Some senders number their last frame 0, whatever came before it.
+		// These were reported as 1 frame, and as 32750 (21m50s).
+		{"last frame numbered 0", []uint16{0, 1, 2, 3, 0 | 0x8000}, "end network 5"},
+		{"late entry, last frame numbered 0", []uint16{20, 21, 22, 0 | 0x8000}, "end network 4"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			g, _, r := ownTXGateway(t)
@@ -106,8 +136,9 @@ func TestRFLateEntryLength(t *testing.T) {
 	}
 	over(50, 51, 52|0x8000)
 	over(0, 1, 2, 3|0x8000)
-	over(200, 201) // lost: no last frame
-	want := []string{"end rf 3", "end rf 4", "end rf 2"}
+	over(200, 201)                 // lost: no last frame
+	over(200, 201, 0, 1, 2|0x8000) // the sender restarted its count
+	want := []string{"end rf 3", "end rf 4", "end rf 2", "end rf 5"}
 	var got []string
 	for _, e := range r.got() {
 		if len(e) > 4 && e[:4] == "end " {
