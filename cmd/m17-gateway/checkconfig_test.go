@@ -109,3 +109,23 @@ func TestCheckConfigOpensNothing(t *testing.T) {
 		t.Errorf("missing file: %d %q", status, lines)
 	}
 }
+
+// TestCheckConfigHostFile: a line the gateway can't use in a host file is a
+// warning, not a crash, unless it's for the reflector to link to.
+func TestCheckConfigHostFile(t *testing.T) {
+	hosts := filepath.Join(t.TempDir(), "OverrideHosts.txt")
+	if err := os.WriteFile(hosts, []byte("M17-ONE  192.0.2.1 17000\nM17-TWO 192.0.2.2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"M17-ONE": "warning: " + hosts + " line 2 is ignored",
+		"M17-TWO": "error: reflector M17-TWO isn't in the host files",
+	} {
+		path := checkIni(t, "Name=M17-M17", "OverrideHostFile="+hosts+"\nName="+name)
+		var b strings.Builder
+		status := checkConfig(path, &b)
+		if !strings.Contains(b.String(), want) || (status == 0) != (name == "M17-ONE") {
+			t.Errorf("%s: exit %d, %q, want %q", name, status, b.String(), want)
+		}
+	}
+}
