@@ -38,6 +38,8 @@ OverrideHostFile=/opt/m17/m17-gateway/OverrideHosts.txt
 ; still repeats.
 Name=M17-M17
 Module=C
+; Say so on the air when the link is made, lost, not answered or refused
+;AnnounceLinks=true
 
 [Log]
 ; Logging levels: ERROR, INFO, DEBUG

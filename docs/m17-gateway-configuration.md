@@ -44,7 +44,7 @@ Summary of which keys each modem uses (details in the sections below):
 |---|---|---|---|---|
 | `Callsign` | yes | | A valid amateur callsign, at most 9 characters, optionally with a prefix (`EA/N1ADJ`) or a suffix after a space, `-`, `/` or `.` (`N1ADJ G`, `N1ADJ-1`) | The hotspot's callsign. It's converted to upper case, and `N1ADJ G` is padded to `N1ADJ    G` (the letter in the ninth position), as reflectors expect. The gateway links to reflectors with it and uses it as the source of what it transmits itself: announcements, echo playback and repeats in duplex. An empty or missing value is a configuration error. |
 | `DashboardLog` | no | empty: no dashboard log | A file path | File of JSON events, one per line (streams, packets, reflector links), that rpi-dashboard reads. Appended to; created if missing. A path that can't be opened stops the gateway. See [DashboardLog.md](../DashboardLog.md). |
-| `AudioDir` | no | `audio/` | A directory | Voice clips (`*.dat`, plus `speak.dat` and `speak.index` for spoken callsigns) used for link announcements. A relative path is relative to the executable's directory, not the working directory. The directory must exist, or the gateway won't start. |
+| `AudioDir` | no | `audio/` | A directory | Voice clips (`*.dat`, plus `speak.dat` and `speak.index` for spoken callsigns) used for link announcements and the spoken `/INFO` reply. A relative path is relative to the executable's directory, not the working directory. The directory must exist, or the gateway won't start. |
 
 ## [Radio]
 
@@ -77,6 +77,7 @@ Staying inside the amateur band you're licensed for is up to you; the gateway ch
 |---|---|---|---|---|
 | `Name` | no | empty: RF only | A reflector name from a host file, e.g. `M17-M17` | The reflector to link to at startup. Empty runs without a reflector: nothing goes to or comes from the network, local RF works as usual, and a duplex hotspot still repeats. A name in neither host file stops the gateway (`reflector … not found`). |
 | `Module` | no | empty | One letter, `A`–`Z`, or empty | The reflector module to link to. Normally set it; empty sends a connect request with no module, which reflectors generally don't accept. A single space counts as empty. |
+| `AnnounceLinks` | no | `true` | Boolean | Speak on the air when the link to the reflector is made, lost, not answered or refused; see [Link announcements](m17-gateway-commands.md#link-announcements). `false` turns only these off: `/INFO` still answers. |
 | `HostFile` | no | empty: none | A file path | The reflector list: one reflector per line, `NAME ADDRESS PORT`, separated by spaces or tabs; `#` starts a comment. The address may be IPv4, IPv6 or a hostname. On the M17 hotspot image a daily job keeps it up to date. A path that can't be read stops the gateway. |
 | `OverrideHostFile` | no | empty: none | A file path | Same format as `HostFile`; your own entries. A name in this file wins over the same name in `HostFile`, and it isn't overwritten by updates. |
 

@@ -51,6 +51,10 @@ Usage of gateway:
 
 By default, the gateway looks for configuration in `gateway.ini` in the working directory. [`cmd/m17-gateway/packaging/m17-gateway.ini.sample`](cmd/m17-gateway/packaging/m17-gateway.ini.sample) is a starting point, and [docs/m17-gateway-configuration.md](docs/m17-gateway-configuration.md) describes every setting.
 
+#### Radio Commands
+
+Set your radio's destination to `/ECHO` to hear your own transmission back, or `/INFO` to ask which reflector the gateway is linked to. See [docs/m17-gateway-commands.md](docs/m17-gateway-commands.md).
+
 ### GUI Messaging Client
 
 [m17-message](./cmd/m17-message/) is a cross-platform GUI network messaging client. It's based on [Fybro](https://github.com/andydotxyz/fybro), a  messaging app built using [Fyne](https://fyne.io/), a framework for building multi-platform GUI apps in Go. To build the client just run `go build` in the `m17-message` directory. For more packaging options, see the [Fyne docs](https://docs.fyne.io/started/packaging).
