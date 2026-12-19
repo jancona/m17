@@ -55,6 +55,7 @@ type config struct {
 	hostfile         *inet.Hostfile
 	overrideHostfile *inet.Hostfile
 	audioDir         string
+	announceLinks    bool
 	mqtt             *mqttstatus.Publisher // nil when [MQTT] Enable is off
 }
 
@@ -130,6 +131,12 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 	overrideHostFile := cfg.Section("Reflector").Key("OverrideHostFile").String()
 	reflectorName := cfg.Section("Reflector").Key("Name").String()
 	reflectorModule := cfg.Section("Reflector").Key("Module").String()
+	announceLinks := true
+	var announceLinksErr error
+	if k := cfg.Section("Reflector").Key("AnnounceLinks"); k.String() != "" {
+		announceLinks, announceLinksErr = k.Bool()
+		announceLinksErr = keyErr("AnnounceLinks", announceLinksErr)
+	}
 	logLevel := cfg.Section("Log").Key("Level").String()
 	logPath := cfg.Section("Log").Key("Path").String()
 	logRoot := cfg.Section("Log").Key("Root").String()
@@ -243,6 +250,7 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 		// boot0PinErr,
 		callsignErr,
 		reflectorModuleErr,
+		announceLinksErr,
 		logLevelErr,
 		symbolsInErr,
 		symbolsOutErr,
@@ -280,6 +288,7 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 		hostfile:         reflectorHostfile,
 		overrideHostfile: reflectorOverrideHostfile,
 		audioDir:         audioDir,
+		announceLinks:    announceLinks,
 		mqtt:             mqttPub,
 	}, err
 }
@@ -470,6 +479,15 @@ type Gateway struct {
 	ownVoiceMutex sync.Mutex
 	speaking      bool           // one is going out
 	ownVoiceQueue []func() error // and these are waiting for it
+
+	// The link to the reflector and its announcements (linkstatus.go)
+	announceLinks      bool       // [Reflector] AnnounceLinks; set once
+	linkMutex          sync.Mutex // guards the rest
+	link               linkStatus
+	lastLinkEvent      string
+	announcing         bool     // announcements are on, and the modem is running
+	announcement       []string // the next one's clips; nil for none
+	announcementQueued bool     // it is in packetQueue
 }
 
 func NewGateway(cfg config, modem modem.Modem) (*Gateway, error) {
@@ -493,6 +511,7 @@ func NewGateway(cfg config, modem modem.Modem) (*Gateway, error) {
 		rxHoldoff:        cfg.rxHoldoff,
 		packetGap:        cfg.packetGap,
 		packetQueue:      make(chan func() error, packetQueueLen),
+		announceLinks:    cfg.announceLinks,
 	}
 	g.report().starting(cfg.modemType, cfg.modemInfo(modem))
 	go g.sendPackets()
@@ -798,12 +817,8 @@ func (g *Gateway) receivedRFStreamEOT(lsf m17.LSF, sid, fn uint16, ber float64) 
 	case LocalCommand:
 		switch lsf.Dst.Callsign() {
 		case "/INFO", "#INFO":
-			if g.inetClient != nil {
-				linkedTo := g.inetClient.Name + " " + string(g.inetClient.Module)
-				g.speak(func() error { return g.playMessage("welcome", "callsign", "is_linked_to", linkedTo) })
-			} else {
-				g.speak(func() error { return g.playMessage("welcome", "callsign", "is_unlinked") })
-			}
+			msg := g.infoMessage()
+			g.speak(func() error { return g.playMessage(msg...) })
 		}
 	}
 	// Aggregate decode quality over the whole stream. Logged here as well as to
@@ -897,6 +912,7 @@ func (g *Gateway) Run() {
 		g.receivedRFPacket,
 	)
 	g.modem.StartDecoding(d.DecodeFrame)
+	g.startAnnouncing()
 	// Run until we're terminated then clean up
 	log.Print("[DEBUG] client: Waiting for close signal")
 	// wait for a close signal then clean up
@@ -946,11 +962,7 @@ func (g *Gateway) infoPacket(p m17.Packet) error {
 	p.LSF.Dst = p.LSF.Src
 	p.LSF.Src = g.encodedCallsign
 	p.LSF.CalcCRC()
-	msg := g.callsign + " is not linked to a reflector"
-	if g.inetClient != nil {
-		msg = g.callsign + " is linked to " + g.inetClient.Name + " " + string(g.inetClient.Module)
-	}
-	p.Payload = append(([]byte)(msg), 0) // NULL terminate the string
+	p.Payload = append([]byte(g.infoText()), 0) // NULL terminate the string
 	p.CalcCRC()
 	err = g.queueOwnPacket(p)
 	return err

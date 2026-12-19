@@ -170,7 +170,8 @@ func (d dashReporter) packet(source string, lsf *m17.LSF, p *m17.Packet, ber flo
 }
 func (d dashReporter) gnss(source string, lsf *m17.LSF) { d.l.LogGNSS(lsf, dashType(source)) }
 
-// linkEvent turns the reflector client's events into link reports.
+// linkEvent turns the reflector client's events into link reports and
+// announcements.
 func (g *Gateway) linkEvent(event, name string, module byte) {
 	switch event {
 	case inet.EventConnect:
@@ -184,6 +185,7 @@ func (g *Gateway) linkEvent(event, name string, module byte) {
 	case inet.EventClosed:
 		g.report().link(linkUnlinked, reasonShutdown, name, module)
 	}
+	g.linkChanged(event, name, module)
 }
 
 // moduleByte is a [Reflector] Module as the client stores it: 0 for none.

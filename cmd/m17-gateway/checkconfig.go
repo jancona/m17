@@ -16,7 +16,7 @@ import (
 var knownKeys = map[string][]string{
 	"General":   {"Callsign", "DashboardLog", "AudioDir"},
 	"Radio":     {"RXFrequency", "TXFrequency", "Power", "AFC", "FrequencyCorr", "Duplex", "RXHoldoff", "PacketGap"},
-	"Reflector": {"HostFile", "OverrideHostFile", "Name", "Module"},
+	"Reflector": {"HostFile", "OverrideHostFile", "Name", "Module", "AnnounceLinks"},
 	"Log":       {"Level", "Path", "Root"},
 	"MQTT":      {"Enable", "Host", "Port", "Auth", "Username", "Password", "Keepalive", "Name", "LogLevel"},
 	"Modem":     modem.ConfigKeys(),

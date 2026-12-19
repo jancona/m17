@@ -104,3 +104,35 @@ func TestMQTTConfigDefaults(t *testing.T) {
 		t.Error("MQTT on without an [MQTT] section")
 	}
 }
+
+func TestAnnounceLinksConfig(t *testing.T) {
+	for _, tc := range []struct {
+		line    string
+		want    bool
+		wantErr bool
+	}{
+		{"", true, false},
+		{"AnnounceLinks=", true, false},
+		{"AnnounceLinks=true", true, false},
+		{"AnnounceLinks=false", false, false},
+		{"AnnounceLinks=sometimes", false, true},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "gateway.ini")
+			text := strings.Replace(configIni, "[Reflector]\n", "[Reflector]\n"+tc.line+"\n", 1)
+			if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c, err := loadConfig(p, "", "")
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "AnnounceLinks") {
+					t.Errorf("got %v, want an error naming AnnounceLinks", err)
+				}
+				return
+			}
+			if err != nil || c.announceLinks != tc.want {
+				t.Errorf("announceLinks %v, error %v; want %v", c.announceLinks, err, tc.want)
+			}
+		})
+	}
+}
