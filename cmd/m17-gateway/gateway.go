@@ -456,9 +456,8 @@ type Gateway struct {
 	netStreamMutex  sync.Mutex
 	netStreamActive bool
 	lastFrameTimer  *time.Timer
-	lastLSF         *m17.LSF // Workaround for reflectors that change the SRC during the stream
-	firstNetFN      uint16   // the current Internet stream's first frame number heard
-	lastNetFN       uint16   // and its latest
+	lastLSF         *m17.LSF     // Workaround for reflectors that change the SRC during the stream
+	netLength       streamLength // of the current Internet stream
 	lastStreamID    uint16
 	netStreamHeld   bool         // reflector voice is being held back
 	ownReport       *ownReport   // the gateway's own transmission being reported as network voice
@@ -468,10 +467,8 @@ type Gateway struct {
 	rfHeld          bool         // the current RF stream's repeat is being held back
 	// The echo being recorded; only the decoder's goroutine uses it
 	echoStream []m17.StreamDatagram
-	// The first frame number heard of the current RF stream, once
-	// rfFirstHeard; only the decoder's goroutine uses them
-	rfFirstFN    uint16
-	rfFirstHeard bool
+	// Of the current RF stream; only the decoder's goroutine uses it
+	rfLength streamLength
 	// Once running, only used through speak
 	audioClips map[string][]byte
 
@@ -634,7 +631,7 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		g.report().voiceStart("network", &lsf, sd.FrameNumber&0x7fff != 0, 0)
 		g.netStreamActive = true
 		g.lastStreamID = sd.StreamID
-		g.firstNetFN = sd.FrameNumber & 0x7fff
+		g.netLength = streamLength{}
 		g.lastLSF = &lsf
 		// Provide a backstop if we don't receive a last frame packet
 		var t *time.Timer
@@ -648,11 +645,11 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	} else {
 		g.lastFrameTimer.Reset(time.Second)
 	}
-	g.lastNetFN = sd.FrameNumber & 0x7fff
+	g.netLength.add(sd.FrameNumber)
 	g.report().gnss("network", &lsf)
 	if sd.LastFrame {
 		log.Printf("[DEBUG] End Internet voice stream: %s", sd)
-		g.report().voiceEnd("network", g.lastLSF, streamFrames(g.firstNetFN, g.lastNetFN), 0, false)
+		g.report().voiceEnd("network", g.lastLSF, g.netLength.frames, 0, false)
 		g.lastFrameTimer.Stop()
 		g.clearNetStream()
 	}
@@ -669,17 +666,49 @@ func (g *Gateway) netStreamTimedOut(t *time.Timer) {
 		return
 	}
 	log.Printf("[DEBUG] Timed out Internet voice stream %04x", g.lastStreamID)
-	g.report().voiceEnd("network", g.lastLSF, streamFrames(g.firstNetFN, g.lastNetFN), 0, true)
+	g.report().voiceEnd("network", g.lastLSF, g.netLength.frames, 0, true)
 	g.clearNetStream()
 	g.netStreamMutex.Unlock()
 }
 
-// streamFrames is the number of frames from first to last, frame numbers
-// both, counted in the 15 bits that wrap. It is the length of a stream as
-// heard: one joined partway through (late entry) does not count the frames
-// before it was joined, which a count from 0 to last would.
-func streamFrames(first, last uint16) int {
-	return int((last-first)&0x7fff) + 1
+// maxMissedFrames is how far a frame number may run ahead of the one before
+// it and still mean that the frames between were missed: a second's worth,
+// as in the decoder. A reflector stream silent for longer has timed out.
+const maxMissedFrames = 25
+
+// streamLength measures a voice stream as heard, in frames: from the first
+// frame heard, so one joined partway through (late entry) does not count the
+// frames before it was joined. Frames missed along the way count.
+//
+// It adds up the steps between frame numbers, instead of subtracting the
+// first from the last, because not every sender numbers a stream straight
+// through. Some number the last frame 0, and some count modulo 2048 instead
+// of 0x8000. A step that can't be a few missed frames counts as one frame.
+// Reflector frames also arrive out of order: one that turns up late was
+// already counted, as missed.
+type streamLength struct {
+	frames int
+	last   uint16 // the latest frame number, without the last-frame flag
+}
+
+// add takes in the next frame's number, with its last-frame flag. A repeat
+// of the latest one adds nothing.
+func (l *streamLength) add(fn uint16) {
+	ended := fn&0x8000 != 0
+	fn &= 0x7fff
+	// Frame numbers wrap at 15 bits
+	ahead, behind := (fn-l.last)&0x7fff, (l.last-fn)&0x7fff
+	switch {
+	case l.frames == 0:
+		l.frames = 1
+	case ahead <= maxMissedFrames:
+		l.frames += int(ahead)
+	case behind <= maxMissedFrames && !ended:
+		return // late
+	default:
+		l.frames++
+	}
+	l.last = fn
 }
 
 // clearNetStream forgets the reflector voice stream. Must be called with
@@ -716,7 +745,7 @@ func (g *Gateway) receivedRFLSF(lsf m17.LSF, ber float64) error {
 	if g.getState() == Idle &&
 		lsf.Type[1]&byte(m17.LSFTypeStream) == byte(m17.LSFTypeStream) {
 		g.report().voiceStart("rf", &lsf, false, ber)
-		g.rfFirstHeard = false
+		g.rfLength = streamLength{}
 		g.report().gnss("rf", &lsf)
 		switch lsf.Dst.Callsign() {
 		case "/ECHO", "#ECHO":
@@ -749,10 +778,7 @@ func (g *Gateway) receivedRFStreamFrame(lsf m17.LSF, payload []byte, sid, fn uin
 	} else {
 		g.rxHeard()
 	}
-	if !g.rfFirstHeard {
-		g.rfFirstFN = fn & 0x7fff
-		g.rfFirstHeard = true
-	}
+	g.rfLength.add(fn)
 	var err error
 	sd := m17.NewStreamDatagram(sid, fn, &lsf, payload)
 	switch g.getState() {
@@ -831,13 +857,11 @@ func (g *Gateway) receivedRFStreamEOT(lsf m17.LSF, sid, fn uint16, ber float64) 
 	// stream. It means the same for every modem, soft bits or hard.
 	log.Printf("[DEBUG] RF voice stream %04x ended at frame %04x, bit error rate %.2f%% before FEC",
 		sid, fn&0x7fff, ber)
+	// fn is the last frame's number, already counted, or the next one if the
+	// stream ended at an EOT marker without a frame flagged last
+	g.rfLength.add(fn)
 	// A stream that timed out has no last-frame flag
-	first := fn & 0x7fff
-	if g.rfFirstHeard {
-		first = g.rfFirstFN
-	}
-	g.rfFirstHeard = false
-	g.report().voiceEnd("rf", &lsf, streamFrames(first, fn), ber, fn&0x8000 == 0)
+	g.report().voiceEnd("rf", &lsf, g.rfLength.frames, ber, fn&0x8000 == 0)
 	return nil
 }
 func (g *Gateway) receivedRFPacket(lsf m17.LSF, payload []byte, ber float64) error {
