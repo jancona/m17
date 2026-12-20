@@ -236,6 +236,7 @@ type CC1200 struct {
 	// guards the fields below it.
 	txStreamMutex sync.Mutex
 	txStreamID    uint16      // stream being transmitted
+	txSource      string      // who it is from; see streamSource
 	txLICH        lichCounter // its LICH_CNT
 	txLastFN      uint16      // frame number of its last frame written
 	txLastFrame   time.Time   // when that frame was written
@@ -625,6 +626,7 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	// [EOT,] [preamble, LSF,] stream frame[, EOT]
 	if firstFrame || handover {
 		m.txLICH = 0
+		m.txSource = streamSource(sd.LSF)
 	}
 	bursts, err := streamFrameBursts(sd, firstFrame, handover, m.txLICH.next())
 	if err != nil {
@@ -681,8 +683,8 @@ func (m *CC1200) endStalledStream() {
 	// The stall is being dealt with: keep the safety timeout for a write
 	// that hangs, not for this.
 	m.txTimer.Reset(txTimeout)
-	log.Printf("[INFO] CC1200 stream %04x stopped after frame %04x without a last frame; ending it with an EOT",
-		m.txStreamID, m.txLastFN&0x7fff)
+	log.Printf("[INFO] CC1200 stream %04x %s stopped after frame %04x without a last frame; ending it with an EOT",
+		m.txStreamID, m.txSource, m.txLastFN&0x7fff)
 	_, err := m.writeSymbols(m17.AppendEOT(nil))
 	if err == nil {
 		err = m.flushTXData()

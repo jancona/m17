@@ -314,7 +314,7 @@ func TestCC1200StalledStreamEndsWithEOT(t *testing.T) {
 		t.Errorf("stream ended %v after its last frame, before txStallCC1200 (%v)", took, txStallCC1200)
 	}
 	hat.check(t, want, 1)
-	if !strings.Contains(logged.String(), "stream 1234 stopped after frame 0002") {
+	if !strings.Contains(logged.String(), "stream 1234 from N0CALL (local) stopped after frame 0002") {
 		t.Errorf("no log of the stall in:\n%s", logged)
 	}
 

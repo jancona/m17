@@ -2,11 +2,13 @@ package modem
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"os"
 	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/jancona/m17"
@@ -417,10 +419,12 @@ const txStartBurstsSX1255 = 3
 
 // sx1255WriteBursts converts bursts of M17 symbols to IQ samples and writes them
 // to the ALSA playback device. start says that a transmission starts with them:
-// the first txStartBurstsSX1255 are then written together.
-func (m *SX1255) sx1255WriteBursts(bursts [][]m17.Symbol, start bool) error {
+// the first txStartBurstsSX1255 are then written together. what says what
+// the bursts are, for the log, such as "frame 002a of stream 0182 from
+// N0CALL (local)".
+func (m *SX1255) sx1255WriteBursts(bursts [][]m17.Symbol, start bool, what func() string) error {
 	return m.modulateBursts(bursts, start, func(iq []complex128) error {
-		if err := m.sx1255WriteIQ(iq); err != nil {
+		if err := m.sx1255WriteIQ(iq, what); err != nil {
 			return err
 		}
 		// Data is still flowing: push back the safety timeout. Without this a
@@ -505,14 +509,21 @@ func packIQ(iq []complex128) []byte {
 	return buf
 }
 
-// sx1255WriteIQ writes IQ samples to the ALSA playback device.
-func (m *SX1255) sx1255WriteIQ(iq []complex128) error {
+// sx1255WriteIQ writes IQ samples, of what (see sx1255WriteBursts), to the
+// ALSA playback device.
+func (m *SX1255) sx1255WriteIQ(iq []complex128, what func() string) error {
 	buf := packIQ(iq)
 	frames := len(iq)
 	err := m.playDev.Write(buf, frames)
 	if err != nil {
-		log.Printf("[WARN] ALSA playback write error, recovering: %v", err)
-		// Try to recover from underrun
+		if errors.Is(err, syscall.EPIPE) {
+			// An underrun: the playback buffer (131 ms) played out before
+			// this was written. On reflector voice that is usually a gap in
+			// the stream from the network; a busy CPU can also do it.
+			log.Printf("[WARN] SX1255 transmit buffer ran dry: %s came late", what())
+		} else {
+			log.Printf("[WARN] SX1255 playback write error at %s, recovering: %v", what(), err)
+		}
 		if perr := recoverALSA(m.playDev); perr != nil {
 			log.Printf("[ERROR] ALSA playback recovery failed: %v", perr)
 			return fmt.Errorf("ALSA playback recovery: %w", perr)
