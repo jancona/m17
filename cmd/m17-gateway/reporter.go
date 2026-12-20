@@ -11,8 +11,8 @@ import (
 	"github.com/jancona/m17/modem"
 )
 
-// reporter is told about what the gateway does: dashboard.log and MQTT
-// both hear about it through here. source is "rf" or "network".
+// reporter is told about what the gateway does: dashboard.log, the log
+// and MQTT all hear about it through here. source is "rf" or "network".
 type reporter interface {
 	starting(modemType string, mi modemInfo)
 	stopping()
@@ -197,9 +197,12 @@ func moduleByte(m string) byte {
 }
 
 // reporter builds the configured reporters: dashboard.log (a no-op when
-// it's off) and MQTT when it's on.
+// it's off), the log's line for each transmission, and MQTT when it's on.
 func (c config) reporter() reporter {
 	rs := reporters{dashReporter{dashboard.New(c.dashboardLogger)}}
+	if cs, err := m17.EncodeCallsign(c.callsign); err == nil {
+		rs = append(rs, newLogReporter(*cs))
+	}
 	if c.mqtt != nil {
 		rs = append(rs, newMQTTReporter(c.mqtt))
 	}

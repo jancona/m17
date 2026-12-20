@@ -254,7 +254,7 @@ func (m *SX1255) captureLoop(dev *alsa.Device) {
 			// Log the first few, then only occasionally: a dead I2S clock
 			// produces one of these every read, indefinitely.
 			if consecutiveErrors <= 3 || consecutiveErrors%50 == 0 {
-				log.Printf("[ERROR] ALSA capture read error (%d): %v", consecutiveErrors, err)
+				log.Printf("[WARN] ALSA capture read error (%d): %v", consecutiveErrors, err)
 			}
 			if rerr := recoverALSA(dev); rerr != nil {
 				if consecutiveErrors <= 3 || consecutiveErrors%50 == 0 {
@@ -519,8 +519,10 @@ func (m *SX1255) sx1255WriteIQ(iq []complex128, what func() string) error {
 		if errors.Is(err, syscall.EPIPE) {
 			// An underrun: the playback buffer (131 ms) played out before
 			// this was written. On reflector voice that is usually a gap in
-			// the stream from the network; a busy CPU can also do it.
-			log.Printf("[WARN] SX1255 transmit buffer ran dry: %s came late", what())
+			// the stream from the network; a busy CPU can also do it. The
+			// caller sums them up for the stream or packet.
+			m.txUnderruns.Add(1)
+			log.Printf("[DEBUG] SX1255 transmit buffer ran dry: %s came late", what())
 		} else {
 			log.Printf("[WARN] SX1255 playback write error at %s, recovering: %v", what(), err)
 		}

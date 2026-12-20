@@ -40,7 +40,6 @@ func (m *Dummy) TransmitVoiceStream(sd m17.StreamDatagram) error {
 func (m *Dummy) Read(p []byte) (n int, err error) {
 	l := len(p)
 	el := len(m.extra)
-	log.Printf("[DEBUG] Request to read %d bytes, el: %d", l, el)
 	if el < l {
 		rl := (l - el) / 5
 		if (l-el)%5 > 0 {
@@ -52,7 +51,6 @@ func (m *Dummy) Read(p []byte) (n int, err error) {
 			rl += 4 - rl%4
 		}
 		sBuff := make([]byte, rl)
-		log.Printf("[DEBUG] Attempting to read %d bytes", len(sBuff))
 		nn, err := m.In.Read(sBuff)
 		if err != nil {
 			log.Printf("[ERROR] Dummy Read failed: %v", err)
@@ -60,7 +58,6 @@ func (m *Dummy) Read(p []byte) (n int, err error) {
 				return 0, err
 			}
 		}
-		log.Printf("[DEBUG] Read %d bytes", nn)
 		if nn%4 != 0 {
 			// panic("handle this!")
 			nn -= nn % 4
@@ -76,7 +73,6 @@ func (m *Dummy) Read(p []byte) (n int, err error) {
 	}
 	n = copy(p, m.extra[:l])
 	m.extra = m.extra[l:]
-	log.Printf("[DEBUG] Returning %d bytes", n)
 	return
 }
 

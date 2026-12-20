@@ -145,7 +145,6 @@ func generateLSFBits(l m17.LSF) ([]m17.Bit, error) {
 }
 
 func generateLSFSymbols(l *m17.LSF) ([]m17.Symbol, error) {
-	// log.Printf("[DEBUG] generateLSFSymbols(%v)", *l)
 	// bits, err := generateLSFBits(l)
 	// if err != nil {
 	// 	return nil, fmt.Errorf("unable to encode LSF: %w", err)
@@ -211,7 +210,6 @@ func generateStreamSymbols(sd m17.StreamDatagram, lichCnt int) ([]m17.Symbol, er
 	rfBits := m17.InterleaveBits(encodedBits)
 	rfBits = m17.RandomizeBits(rfBits)
 	syms = m17.AppendBits(syms, rfBits)
-	// log.Printf("[DEBUG] len(syms): %d, syms: [% v]", len(syms), syms)
 	return syms, nil
 }
 
@@ -230,7 +228,6 @@ func unpackBits(in []byte) []m17.Bit {
 	return bits
 }
 func packBits(in []m17.Bit) []byte {
-	// log.Printf("[DEBUG] packBits in: % v", in)
 	bytes := make([]byte, len(in)/8)
 	for i := range bytes {
 		for j := range 8 {
@@ -239,6 +236,5 @@ func packBits(in []m17.Bit) []byte {
 			}
 		}
 	}
-	// log.Printf("[DEBUG] packBits out: % 02x", bytes)
 	return bytes
 }

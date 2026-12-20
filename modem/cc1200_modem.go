@@ -134,7 +134,6 @@ func newCommandV2(cmd byte, data []byte) commandV2 {
 	ret.cmd = cmd
 	ret.size = uint16(len(data) + 3)
 	ret.data = data
-	// log.Printf("[DEBUG] newCommandV2(%d, [% x]): %v", cmd, data, ret)
 	return ret
 }
 
@@ -293,7 +292,7 @@ func NewCC1200(
 	}
 	ret.initTX()
 
-	log.Printf("[DEBUG] Opening modem")
+	log.Printf("[DEBUG] Opening CC1200 modem")
 	err = ret.gpioSetup(nRSTPin, boot0Pin)
 	if err != nil {
 		return nil, err
@@ -312,7 +311,7 @@ func NewCC1200(
 		// defer pub.Close()
 		err := pub.Listen(fmt.Sprintf("tcp://*:%d", zmqPort))
 		if err != nil {
-			log.Fatalf("Could not listen on ZeroMQ port %d: %v", zmqPort, err)
+			log.Fatalf("[ERROR] Could not listen on ZeroMQ port %d: %v", zmqPort, err)
 		}
 		go func() {
 			buf := make([]byte, 0, 2048)
@@ -327,7 +326,6 @@ func NewCC1200(
 	}
 
 	go ret.processReceivedData(zmqSource)
-	log.Printf("[DEBUG] ping()")
 	_, err = ret.commandWithResponse(newCommandV2(cc1200CmdPing, []byte{}))
 	if err != nil {
 		return nil, fmt.Errorf("test PING: %w", err)
@@ -341,11 +339,6 @@ func NewCC1200(
 		log.Printf("[INFO] CC1200 modem ident: %q", ret.ident)
 	}
 	// ret.debugLog, err = os.OpenFile("/home/jim/debug.sym", os.O_CREATE|os.O_WRONLY, 0644)
-	// if err != nil {
-	// 	log.Printf("[DEBUG] Failure opening debug log: %v", err)
-	// } else {
-	// 	log.Printf("[DEBUG] Opened debug log: %v", ret.debugLog)
-	// }
 	err = ret.setRXFreq(rxFrequency)
 	if err != nil {
 		return nil, fmt.Errorf("setRXFreq: %w", err)
@@ -422,9 +415,6 @@ func (m *CC1200) processReceivedData(zmqSource chan byte) {
 			log.Printf("[ERROR] Error reading data from modem: %v", err)
 			break
 		}
-		// if badCnt > 0 {
-		// 	log.Printf("[ERROR] received %v bad bytes: [% x]\n    prev cmd: %v\n    next cmd: %v", badCnt, badBuf, prevCmd, cmd)
-		// }
 		badBuf = nil
 		badCnt = 0
 		prevCmd = cmd
@@ -445,7 +435,7 @@ func (m *CC1200) processReceivedData(zmqSource chan byte) {
 			case m.cmdSource <- cmd:
 			default:
 				// Channel is full, so drop this cmd
-				log.Printf("[ERROR] processReceivedData dropped cmd: %d, size: %d, prevCmd: %d, size: %d",
+				log.Printf("[WARN] CC1200 dropped a command from the modem: %d, size: %d, after %d, size: %d",
 					cmd.cmd, cmd.size, prevCmd.cmd, prevCmd.size)
 			}
 		}
@@ -501,7 +491,7 @@ func (m *CC1200) setNRSTGPIO(set bool) error {
 		// Emulation mode
 		return nil
 	}
-	log.Printf("[DEBUG] setNRSTGPIO(%v)", set)
+	log.Printf("[DEBUG] CC1200 nRST GPIO %v", set)
 	if set {
 		return m.nRST.SetValue(1)
 	}
@@ -513,7 +503,7 @@ func (m *CC1200) setBoot0GPIO(set bool) error {
 		// Emulation mode
 		return nil
 	}
-	log.Printf("[DEBUG] setBoot0GPIO(%v)", set)
+	log.Printf("[DEBUG] CC1200 BOOT0 GPIO %v", set)
 	if set {
 		return m.boot0.SetValue(1)
 	}
@@ -522,7 +512,6 @@ func (m *CC1200) setBoot0GPIO(set bool) error {
 
 // Reset the modem
 func (m *CC1200) Reset() error {
-	log.Print("[DEBUG] modem Reset()")
 	err1 := m.setBoot0GPIO(false)
 	err2 := m.setNRSTGPIO(false)
 	time.Sleep(50 * time.Millisecond)
@@ -538,7 +527,7 @@ func (m *CC1200) Reset() error {
 // initTX sets up the transmit timers, stopped until there is something to send.
 func (m *CC1200) initTX() {
 	m.txTimer = time.AfterFunc(txTimeout, func() {
-		log.Printf("[DEBUG] TX timeout")
+		log.Printf("[WARN] CC1200 TX timeout: switching TX off")
 		m.stopTX()
 		m.Start()
 	})
@@ -549,7 +538,6 @@ func (m *CC1200) initTX() {
 }
 
 func (m *CC1200) Close() error {
-	log.Print("[DEBUG] modem Close()")
 	m.stopRX()
 	m.stopTX()
 	m.nRST.Close()
@@ -561,7 +549,6 @@ func (m *CC1200) Close() error {
 }
 
 func (m *CC1200) TransmitPacket(p m17.Packet) error {
-	log.Printf("[DEBUG] TransmitPacket: %v", p)
 	m.stopRX()
 	time.Sleep(2 * time.Millisecond)
 	m.startTX()
@@ -590,12 +577,10 @@ func (m *CC1200) TransmitPacket(p m17.Packet) error {
 	if err != nil {
 		return fmt.Errorf("failed to send packet: %w", err)
 	}
-	log.Printf("[DEBUG] Finished TransmitPacket")
 	onAir := started.Add(time.Duration(sent) * time.Second / samplesPerSecond)
 	wait := time.Until(onAir.Add(packetEndMargin))
 	m.txTimer.Reset(wait + txTimeout)
 	time.Sleep(wait)
-	log.Printf("[DEBUG] Finished TransmitPacket wait")
 	m.stopTX()
 	m.Start()
 	return nil
@@ -604,7 +589,6 @@ func (m *CC1200) TransmitPacket(p m17.Packet) error {
 func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	m.txStreamMutex.Lock()
 	defer m.txStreamMutex.Unlock()
-	// log.Printf("[DEBUG] TransmitVoiceStream id: %04x, fn: %04x, last: %v", sd.StreamID, sd.FrameNumber, sd.LastFrame)
 	m.mutex.Lock()
 	firstFrame := m.txState != txActiveCC1200
 	m.mutex.Unlock()
@@ -615,18 +599,14 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	handover := !firstFrame && sd.StreamID != m.txStreamID
 	m.txStreamID = sd.StreamID
 	if handover {
-		log.Printf("[DEBUG] Stream %04x takes over, sending EOT", sd.StreamID)
-	}
-	if firstFrame || handover {
-		log.Printf("[DEBUG] Sending LSF for stream %x, lsf: %v", sd.StreamID, sd.LSF)
-	}
-	if sd.LastFrame {
-		log.Printf("[DEBUG] Sending EOT for stream %04x, fn %04x", sd.StreamID, sd.FrameNumber)
+		log.Printf("[DEBUG] CC1200 stream %04x takes over from %04x, sending EOT", sd.StreamID, m.txStreamID)
 	}
 	// [EOT,] [preamble, LSF,] stream frame[, EOT]
 	if firstFrame || handover {
 		m.txLICH = 0
 		m.txSource = streamSource(sd.LSF)
+		log.Printf("[DEBUG] CC1200 transmitting stream %04x %s from frame %04x",
+			sd.StreamID, m.txSource, sd.FrameNumber&0x7fff)
 	}
 	bursts, err := streamFrameBursts(sd, firstFrame, handover, m.txLICH.next())
 	if err != nil {
@@ -649,9 +629,7 @@ func (m *CC1200) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		if err != nil {
 			return fmt.Errorf("failed to send stream: %w", err)
 		}
-		log.Printf("[DEBUG] Finished TransmitVoiceStream")
 		time.Sleep(endTXWait)
-		log.Printf("[DEBUG] Finished TransmitVoiceStream wait")
 		m.stopTX()
 		m.Start()
 		return nil
@@ -703,7 +681,7 @@ func (m *CC1200) endStalledStream() {
 }
 
 func (m *CC1200) startTX() error {
-	log.Printf("[DEBUG] startTX()")
+	log.Printf("[DEBUG] CC1200 TX on")
 	// Drop what a transmission that was cut off left behind
 	m.txPending = nil
 	err := m.commandWithErrResponse(newCommandV2(cc1200CmdTXStart, []byte{1}))
@@ -714,18 +692,16 @@ func (m *CC1200) startTX() error {
 	m.mutex.Lock()
 	m.txState = txActiveCC1200
 	m.mutex.Unlock()
-	// log.Printf("[DEBUG] startTX() txTimer.Reset")
 	m.txTimer.Reset(txTimeout)
 	return nil
 }
 
 func (m *CC1200) stopTX() {
-	log.Print("[DEBUG] modem stopTX()")
+	log.Print("[DEBUG] CC1200 TX off")
 	m.mutex.Lock()
 	// Only stop if we've started
 	if m.txState == txActiveCC1200 {
 		m.mutex.Unlock()
-		// log.Print("[DEBUG] modem stopping TX")
 		err := m.commandWithErrResponse(newCommandV2(cc1200CmdTXStart, []byte{0}))
 		if err != nil {
 			log.Printf("[ERROR] stopTX(): %v", err)
@@ -734,7 +710,6 @@ func (m *CC1200) stopTX() {
 		m.txState = txIdleCC1200
 	}
 	m.mutex.Unlock()
-	// log.Printf("[DEBUG] stopTX() txTimer.Stop")
 	m.txTimer.Stop()
 	if m.txStallTimer != nil {
 		m.txStallTimer.Stop()
@@ -742,7 +717,7 @@ func (m *CC1200) stopTX() {
 }
 
 func (m *CC1200) setTXFreq(freq uint32) error {
-	log.Printf("[DEBUG] setTXFreq(%v)", freq)
+	log.Printf("[DEBUG] CC1200 TX frequency %d Hz", freq)
 	data, err := binary.Append(nil, binary.LittleEndian, freq)
 	if err != nil {
 		return fmt.Errorf("encode set TX freq: %w", err)
@@ -764,7 +739,7 @@ func txPowerByte(dbm int8) byte {
 }
 
 func (m *CC1200) setTXPower(dbm int8) error {
-	log.Printf("[DEBUG] setTXPower(%v)", dbm)
+	log.Printf("[DEBUG] CC1200 TX power %v dBm", dbm)
 	cmd := newCommandV2(cc1200CmdSetTXPower, []byte{txPowerByte(dbm)})
 	err := m.commandWithErrResponse(cmd)
 	if err != nil {
@@ -774,17 +749,14 @@ func (m *CC1200) setTXPower(dbm int8) error {
 }
 
 func (m *CC1200) Start() error {
-	// log.Printf("[DEBUG] Start()")
 	m.mutex.Lock()
 	m.txState = txIdleCC1200
 	m.mutex.Unlock()
-	// log.Printf("[DEBUG] sending start cmd")
 	err := m.commandWithErrResponse(newCommandV2(cc1200CmdRXStart, []byte{1}))
 	if err != nil {
 		log.Printf("[ERROR] Start(): %v", err)
 		return fmt.Errorf("send set RX start error: %w", err)
 	}
-	// log.Printf("[DEBUG] end Start()")
 	return nil
 }
 
@@ -793,7 +765,6 @@ func (m *CC1200) stopRX() error {
 	// Only stop if we've started
 	if m.txState == txIdleCC1200 {
 		m.mutex.Unlock()
-		log.Printf("[DEBUG] stopRX()")
 		err := m.commandWithErrResponse(newCommandV2(cc1200CmdRXStart, []byte{0}))
 		if err != nil {
 			log.Printf("[ERROR] stopRX(): %v", err)
@@ -805,7 +776,7 @@ func (m *CC1200) stopRX() error {
 	return nil
 }
 func (m *CC1200) setRXFreq(freq uint32) error {
-	log.Printf("[DEBUG] setRXFreq(%v)", freq)
+	log.Printf("[DEBUG] CC1200 RX frequency %d Hz", freq)
 	data, err := binary.Append(nil, binary.LittleEndian, freq)
 	if err != nil {
 		return fmt.Errorf("encode set RX freq: %w", err)
@@ -819,7 +790,7 @@ func (m *CC1200) setRXFreq(freq uint32) error {
 	return nil
 }
 func (m *CC1200) setAFC(afc bool) error {
-	log.Printf("[DEBUG] setAFC(%v)", afc)
+	log.Printf("[DEBUG] CC1200 AFC %v", afc)
 	var err error
 	var a byte
 	if afc {
@@ -833,7 +804,6 @@ func (m *CC1200) setAFC(afc bool) error {
 	return nil
 }
 func (m *CC1200) getIdent() (string, error) {
-	log.Printf("[DEBUG] getIdent()")
 	resp, err := m.commandWithResponse(newCommandV2(cc1200CmdGetIdent, []byte{}))
 	if err != nil {
 		return "", fmt.Errorf("send get ident: %w", err)
@@ -850,7 +820,7 @@ func (m *CC1200) Ident() string {
 	return m.ident
 }
 func (m *CC1200) setFreqCorrection(corr int16) error {
-	log.Printf("[DEBUG] setFreqCorrection(%v)", corr)
+	log.Printf("[DEBUG] CC1200 frequency correction %v", corr)
 	data, err := binary.Append(nil, binary.LittleEndian, corr)
 	if err != nil {
 		return fmt.Errorf("encode set RX freq: %w", err)
@@ -921,11 +891,9 @@ func (m *CC1200) writeTXBlock(buf []byte) error {
 		if err != nil {
 			return fmt.Errorf("commandWithResponse error: %w", err)
 		}
-		// log.Printf("[DEBUG] writeSymbols() txTimer.Reset")
 		m.txTimer.Reset(txTimeout)
 		resp = rc.data[0]
 		if resp == cc1200ErrBuffFull {
-			// log.Printf("[DEBUG] flow control")
 			// Wait a bit, then retry
 			time.Sleep(m17.FrameTime)
 		}
@@ -943,12 +911,10 @@ func (m *CC1200) writeTXBlock(buf []byte) error {
 }
 
 func (m *CC1200) command(cmd commandV2) error {
-	// log.Printf("[DEBUG] command(): %v", cmd)
 	b, err := cmd.Bytes()
 	if err != nil {
 		return fmt.Errorf("command: %w", err)
 	}
-	// log.Printf("[DEBUG] modem.Write(): [% x]", b)
 	_, err = m.modem.Write(b)
 	if err != nil {
 		log.Printf("[ERROR] modem.Write([% x]): %v", b, err)
@@ -957,7 +923,6 @@ func (m *CC1200) command(cmd commandV2) error {
 	return nil
 }
 func (m *CC1200) commandWithResponse(cmd commandV2) (commandV2, error) {
-	// log.Printf("[DEBUG] commandWithResponse() sending: %v", cmd)
 	// clear old responses
 	for more := true; more; {
 		select {
@@ -982,14 +947,12 @@ func (m *CC1200) commandWithResponse(cmd commandV2) (commandV2, error) {
 	return resp, err
 }
 func (m *CC1200) commandWithErrResponse(cmd commandV2) error {
-	// log.Printf("[DEBUG] commandWithErrResponse() sending: %v", cmd)
 	var err error
 	var respErr int
 	respCmd, err := m.commandWithResponse(cmd)
 	if err != nil {
 		return fmt.Errorf("commandWithErrResponse error: %w", err)
 	}
-	// log.Printf("[DEBUG] respBuf: % x", respBuf)
 	switch len(respCmd.data) {
 	case 1:
 		respErr = int(respCmd.data[0])

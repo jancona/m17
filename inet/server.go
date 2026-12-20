@@ -88,7 +88,7 @@ func (s *Server) handle() {
 				continue
 			}
 			if ne, ok := err.(*net.OpError); ok && ne.Op == "read" && ne.Err.Error() == "use of closed network connection" {
-				log.Print("[DEBUG] Socket closed, exiting listen loop.", nil)
+				log.Print("[DEBUG] Socket closed; no longer listening")
 				return
 			}
 			log.Printf("[ERROR] Error reading packet: %v", err)
@@ -100,9 +100,6 @@ func (s *Server) handle() {
 			continue
 		}
 		magic := string(buf[:m17.MagicLen])
-		if magic != m17.MagicPING && magic != m17.MagicPONG {
-			log.Printf("[DEBUG] Received packet from %s: magic: %s, [% x]", addr, magic, buf)
-		}
 		switch magic {
 		case m17.MagicACKN:
 			// s.recvACKN(buf)
@@ -130,18 +127,15 @@ func (s *Server) handle() {
 			} else {
 				c := s.lookupClient(addr)
 				if c != nil {
-					// log.Printf("[DEBUG] Received PING/PONG from client %v", *c)
 					c.heard()
 				}
 			}
 		case m17.MagicM17Stream:
-			log.Printf("[DEBUG] Server received stream message: % 2x", buf)
 			sd, err := m17.NewStreamDatagramFromBytes(buf)
 			if err != nil {
 				log.Printf("[INFO] Dropping bad stream datagram: %v", err)
 				s.sendNACK(addr)
 			} else {
-				log.Printf("[DEBUG] Server received StreamDatagram: %s", sd)
 				c := s.lookupClient(addr)
 				if c != nil && c.listenOnly {
 					log.Printf("[INFO] Dropping stream from listen-only client %s", addr)
@@ -165,7 +159,7 @@ func (s *Server) handle() {
 				log.Printf("[INFO] Dropping bad packet from %s: %v", addr, err)
 				continue
 			}
-			log.Printf("[DEBUG] Server received packet: %s", p.String())
+			log.Printf("[INFO] Packet from %s (%s)", p.LSF.Summary(), addr)
 			c := s.lookupClient(addr)
 			if c != nil && m17.IsParrot(p.LSF.Dst) {
 				// Answered here, to the sender only, as a current
@@ -230,7 +224,6 @@ func (s *Server) recvConnect(buf []byte, addr *net.UDPAddr, listenOnly bool) {
 }
 
 func (s *Server) sendACKN(addr *net.UDPAddr) error {
-	// log.Print("[DEBUG] Sending ACKN")
 	cmd := make([]byte, 10)
 	copy(cmd, []byte(m17.MagicACKN))
 	_, err := s.conn.WriteToUDP(cmd, addr)
@@ -241,7 +234,6 @@ func (s *Server) sendACKN(addr *net.UDPAddr) error {
 }
 
 func (s *Server) sendNACK(addr *net.UDPAddr) error {
-	// log.Print("[DEBUG] Sending NACK")
 	cmd := make([]byte, 10)
 	copy(cmd, []byte(m17.MagicNACK))
 	_, err := s.conn.WriteToUDP(cmd, addr)
@@ -252,7 +244,6 @@ func (s *Server) sendNACK(addr *net.UDPAddr) error {
 }
 
 func (s *Server) sendPING(encodedCallsign []byte, addr *net.UDPAddr) error {
-	// log.Print("[DEBUG] Sending PING")
 	cmd := make([]byte, 10)
 	copy(cmd, []byte(m17.MagicPING))
 	copy(cmd[4:10], encodedCallsign)
@@ -267,7 +258,6 @@ func (s *Server) sendPING(encodedCallsign []byte, addr *net.UDPAddr) error {
 // 	cmd := make([]byte, 10)
 // 	copy(cmd, []byte(m17.MagicDISC))
 // 	copy(cmd[4:10], encodedCallsign[:])
-// 	log.Printf("[DEBUG] Sending DISC cmd: %#v", cmd)
 // 	_, err := s.conn.WriteToUDP(cmd, addr)
 // 	if err != nil {
 // 		return fmt.Errorf("error sending DISC: %w", err)
@@ -278,10 +268,10 @@ func (s *Server) sendPING(encodedCallsign []byte, addr *net.UDPAddr) error {
 func (s *Server) SendPacket(p *m17.Packet, addr *net.UDPAddr) error {
 	cmd := []byte("M17P")
 	cmd = append(cmd, p.ToBytes()...)
-	log.Printf("[DEBUG] Sending Packet: %#v", cmd)
+	log.Printf("[DEBUG] Sending a packet from %s to %s", p.LSF.Summary(), addr)
 	_, err := s.conn.WriteToUDP(cmd, addr)
 	if err != nil {
-		return fmt.Errorf("error sending DISC: %w", err)
+		return fmt.Errorf("error sending packet: %w", err)
 	}
 	return nil
 }
@@ -289,10 +279,9 @@ func (s *Server) SendPacket(p *m17.Packet, addr *net.UDPAddr) error {
 func (s *Server) SendDatagram(sd *m17.StreamDatagram, addr *net.UDPAddr) error {
 	cmd := []byte("M17 ")
 	cmd = append(cmd, sd.ToBytes()...)
-	log.Printf("[DEBUG] Sending StreamDatagram: %#v to %s", cmd, addr.String())
 	_, err := s.conn.WriteToUDP(cmd, addr)
 	if err != nil {
-		return fmt.Errorf("error sending DISC: %w", err)
+		return fmt.Errorf("error sending stream datagram: %w", err)
 	}
 	return nil
 }
@@ -333,7 +322,6 @@ func (s *Server) newClient(callsign []byte, module Module, addr *net.UDPAddr, li
 		if c.stopped {
 			return
 		}
-		// log.Printf("[DEBUG] Sending PING to %s at %s", c.callsign, c.addr.String())
 		s.sendPING(c.encodedCallsign, c.addr)
 		c.pingTimer.Reset(3 * time.Second)
 	})
@@ -401,7 +389,6 @@ func (s *Server) lookupClient(addr *net.UDPAddr) *client {
 	s.mutex.Lock()
 	c := s.clients[key]
 	s.mutex.Unlock()
-	// log.Printf("[DEBUG] lookupClient(%s): %v", key, c)
 	return c
 }
 

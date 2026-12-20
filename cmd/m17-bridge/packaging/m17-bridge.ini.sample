@@ -5,7 +5,7 @@ ListenPort=17000
 Modules=DIA
 
 [Log]
-# Logging levels: ERROR, INFO, DEBUG
+# Logging levels: ERROR, WARN, INFO, DEBUG (see docs/logging.md)
 Level=DEBUG
 
 [Module-D]

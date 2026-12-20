@@ -9,8 +9,8 @@ import (
 	"time"
 
 	"github.com/jancona/m17/inet"
+	"github.com/jancona/m17/logfilter"
 
-	"github.com/hashicorp/logutils"
 	"github.com/jancona/m17/server"
 	"gopkg.in/ini.v1"
 )
@@ -29,7 +29,7 @@ func loadConfig(iniFile string) (*config, error) {
 	log.Printf("[INFO] Loading settings from '%s'", iniFile)
 	cfg, err := ini.Load(iniFile)
 	if err != nil {
-		log.Fatalf("Fail to read config from %s: %v", iniFile, err)
+		log.Fatalf("[ERROR] Fail to read config from %s: %v", iniFile, err)
 	}
 	name := cfg.Section("General").Key("Name").String()
 	listenAddress := cfg.Section("General").Key("ListenAddress").String()
@@ -48,8 +48,8 @@ func loadConfig(iniFile string) (*config, error) {
 	logPath := cfg.Section("Log").Key("Path").String()
 	logRoot := cfg.Section("Log").Key("Root").String()
 	var logLevelErr error
-	if logLevel != "ERROR" && logLevel != "INFO" && logLevel != "DEBUG" {
-		logLevelErr = fmt.Errorf("configured Log Level must be one of ERROR, INFO or DEBUG")
+	if !logfilter.Valid(logLevel) {
+		logLevelErr = fmt.Errorf("configured Log Level must be one of ERROR, WARN, INFO or DEBUG")
 	}
 
 	err = errors.Join(
@@ -84,16 +84,15 @@ func main() {
 	}
 	cfg, err := loadConfig(*configFile)
 	if err != nil {
-		log.Fatalf("Bad configuration: %v", err)
+		log.Fatalf("[ERROR] Bad configuration: %v", err)
 	}
 
 	setupLogging(cfg)
 
 	var b *Bridge
-	log.Printf("[DEBUG] Creating Bridge cfg: %#v", cfg)
 	b, err = NewBridge(cfg)
 	if err != nil {
-		log.Fatalf("Error creating Bridge: %v", err)
+		log.Fatalf("[ERROR] Error creating Bridge: %v", err)
 	}
 	defer b.Close()
 	b.Run()
@@ -107,19 +106,13 @@ func setupLogging(c *config) {
 	if c.logRoot != "" {
 		logWriter, err = os.OpenFile(c.logPath+"/"+c.logRoot+".log", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0640)
 		if err != nil {
-			log.Fatalf("Error opening server output, exiting: %v", err)
+			log.Fatalf("[ERROR] Error opening server output, exiting: %v", err)
 		}
 	}
 
-	filter := &logutils.LevelFilter{
-		Levels:   []logutils.LogLevel{"DEBUG", "INFO", "ERROR"},
-		MinLevel: logutils.LogLevel(minLogLevel),
-		Writer:   logWriter,
-	}
+	filter := logfilter.New(minLogLevel, logWriter)
 	log.SetOutput(filter)
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	// log.SetFlags(0)
-	log.Print("[DEBUG] Debug is on")
 }
 
 type Bridge struct {

@@ -86,7 +86,6 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 		var e int
 		d.lsf, e = decodeLSF(softBits)
 		if d.lsf.CheckCRC() {
-			log.Printf("[DEBUG] Received RF LSF: %s", d.lsf)
 			d.gotLSF = true
 			d.timeoutCnt = 0
 			d.lastStreamFN = 0xffff
@@ -104,15 +103,12 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 				d.packetData = make([]byte, 33*25)
 			}
 			d.receivedRFLSF(*d.lsf, float64(e)/3.68)
-			// } else {
-			// 	log.Printf("[DEBUG] Received RF LSF with bad CRC: %s", d.lsf)
 		}
 
 	case typ == PacketSync && d.syncedType == PacketSync:
 		pktFrame, e := d.decodePacketFrame(softBits)
 		d.errors += e
 		d.bits += 368
-		// log.Printf("[DEBUG] pktFrame: % x", pktFrame)
 		lastFrame := (pktFrame[25] >> 7) != 0
 
 		// If lastFrame is true, this value is the byte count in the frame,
@@ -120,17 +116,9 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 		frameNumOrByteCnt := byte((pktFrame[25] >> 2) & 0x1F)
 
 		if lastFrame && frameNumOrByteCnt > 25 {
-			log.Printf("[INFO] Fixing overrun in last frame: %d > 25", frameNumOrByteCnt)
+			log.Printf("[DEBUG] RF packet's last frame has %d bytes; taking 25", frameNumOrByteCnt)
 			frameNumOrByteCnt = 25
 		}
-
-		log.Printf("[DEBUG] pktFrame[25]: %b, frameNumOrByteCnt: %d, last: %v", pktFrame[25], frameNumOrByteCnt, lastFrame)
-		if lastFrame {
-			log.Printf("[DEBUG] Frame %d BER: %1.1f", d.lastPacketFN+1, float64(e)/3.68)
-		} else {
-			log.Printf("[DEBUG] Frame %d BER: %1.1f", frameNumOrByteCnt, float64(e)/3.68)
-		}
-		// log.Printf("[DEBUG] frameData: % x %s", pktFrame, pktFrame)
 
 		// Offsets in int: frame 10 onwards is past 255 bytes.
 		if frameNumOrByteCnt <= 31 && frameNumOrByteCnt == d.lastPacketFN+1 && !lastFrame {
@@ -142,12 +130,11 @@ func (d *Decoder) DecodeFrame(typ uint16, softBits []SoftBit) {
 			end := start + int(frameNumOrByteCnt)
 			copy(d.packetData[start:end], pktFrame[:frameNumOrByteCnt])
 			d.packetData = d.packetData[:end]
-			// log.Printf("[DEBUG] pktFrame[:frameNumOrByteCnt]: % 0x, d.packetData: % 0x", pktFrame[:frameNumOrByteCnt], d.packetData)
-			log.Printf("[DEBUG] d.packetData: [% 2x]", d.packetData)
 			if CRC(d.packetData) == 0 {
 				d.receivedRFPacket(*d.lsf, d.packetData, float64(d.errors)/float64(d.bits)*100)
 			} else {
-				log.Printf("[DEBUG] Bad CRC not forwarded: %x", CRC(d.packetData))
+				log.Printf("[INFO] Dropping RF packet from %s: bad CRC", d.lsf.Summary())
+				log.Printf("[DEBUG] The packet's data: [% 2x]", d.packetData)
 			}
 			// cleanup
 			d.reset()
@@ -266,7 +253,6 @@ func (d *Decoder) streamFrame(f streamFrame) (ended bool) {
 			}
 		}
 	}
-	// log.Printf("[DEBUG] Received stream frame: FN:%04X, LICH_CNT:%d, e: %d, BER: %1.1f", fn, lichCnt, e, float64(e)/2.72)
 	// The last-frame flag is a single bit inside the convolutionally
 	// coded payload, so a Viterbi failure can set it and end the over
 	// early — after which the decoder resets and the gateway stops
@@ -291,7 +277,6 @@ func (d *Decoder) streamFrame(f streamFrame) (ended bool) {
 		d.receivedRFStream(*d.lsf, d.frameData, d.streamID, d.streamFN, float64(d.errors)/float64(d.bits)*100)
 		d.timeoutCnt = 0
 		if lastFrame {
-			log.Printf("[DEBUG] Last frame for RF voice stream %04x", d.streamID)
 			d.receivedRFStreamEOT(*d.lsf, d.streamID, d.streamFN, float64(d.errors)/float64(d.bits)*100)
 		}
 	}
@@ -304,8 +289,6 @@ func (d *Decoder) streamFrame(f streamFrame) (ended bool) {
 }
 
 func decodeLSF(softBit []SoftBit) (*LSF, int) {
-	// log.Printf("[DEBUG] decodeLSF: len(pld): %d", len(pld))
-	// log.Printf("[DEBUG] softBit: %#v", softBit)
 
 	softBit = DerandomizeSoftBits(softBit)
 
@@ -318,28 +301,11 @@ func decodeLSF(softBit []SoftBit) (*LSF, int) {
 	//shift the buffer 1 position left - get rid of the encoded flushing bits
 	lsf = lsf[1 : LSFLen+1]
 	e := channelBitErrors(lsf, LSFPuncturePattern, LSFFinalBit, dSoftBit)
-	// log.Printf("[DEBUG] lsf: %x", lsf)
-	// if CRC(lsf) == 0 {
-	// 	dst, err := DecodeCallsign(lsf[0:6])
-	// 	if err != nil {
-	// 		log.Printf("[ERROR] Bad dst callsign: %v", err)
-	// 	}
-	// 	src, err := DecodeCallsign(lsf[6:12])
-	// 	if err != nil {
-	// 		log.Printf("[ERROR] Bad src callsign: %v", err)
-	// 	}
-	// 	log.Printf("[DEBUG] dest: %s, src: %s", dst, src)
-	// 	log.Printf("[DEBUG] LSF BER: %1.1f", float64(e)/3.68)
-	// 	// } else {
-	// 	// 	log.Printf("[DEBUG] Bad LSF CRC: %x", CRC(lsf))
-	// }
 	l := NewLSFFromBytes(lsf)
 	return l, e
 }
 
 func (d *Decoder) decodeStreamFrame(softBit []SoftBit) (frameData []byte, lich []byte, lichOK bool, fn uint16, lichCnt byte, e int) {
-	// log.Printf("[DEBUG] decodeStreamFrame: len(pld): %d", len(pld))
-	// log.Printf("[DEBUG] pld: [% 1.1f]", pld)
 
 	softBit = DerandomizeSoftBits(softBit)
 
@@ -353,7 +319,6 @@ func (d *Decoder) decodeStreamFrame(softBit []SoftBit) (frameData []byte, lich [
 	frameData, _ = vd.DecodePunctured(dSoftBit[96:], StreamPuncturePattern)
 	e = channelBitErrors(frameData[1:1+2+16], StreamPuncturePattern, 7, dSoftBit[96:])
 
-	// log.Printf("[DEBUG] frameData[:3]: [% 02x]", frameData[:3])
 	fn = (uint16(frameData[1]) << 8) | uint16(frameData[2])
 
 	//shift 1+2 positions left - get rid of the encoded flushing bits and FN
@@ -363,14 +328,10 @@ func (d *Decoder) decodeStreamFrame(softBit []SoftBit) (frameData []byte, lich [
 }
 
 func (d *Decoder) decodePacketFrame(softBit []SoftBit) ([]byte, int) {
-	// log.Printf("[DEBUG] decodePacketFrame: len(pld): %d", len(pld))
-	// log.Printf("[DEBUG] pld: %#v", pld)
 
 	softBit = DerandomizeSoftBits(softBit)
-	// log.Printf("[DEBUG] derandomized softBit: %#v", softBit)
 
 	dSoftBit := DeinterleaveSoftBits(softBit)
-	// log.Printf("[DEBUG] dSoftBit: %#v", dSoftBit)
 
 	//decode
 	vd := ViterbiDecoder{}
@@ -438,7 +399,7 @@ func CalcSoftbits(pld []Symbol) []SoftBit {
 func (d *Decoder) lichLSF(lsf *LSF, e int) {
 	newStream := d.syncedType != StreamSync || !d.gotLSF
 	if !newStream && !sameStream(d.lsf, lsf) {
-		log.Printf("[DEBUG] LICH names a new stream: %s", lsf)
+		log.Printf("[DEBUG] LICH names a new stream, from %s", lsf.Summary())
 		// The ending stream's counts exclude this frame, which belongs to
 		// the new one.
 		ber := float64(d.errors-e) / float64(max(d.bits-272, 1)) * 100

@@ -85,7 +85,7 @@ Staying inside the amateur band you're licensed for is up to you; the gateway ch
 
 | Key | Required | Default | Values | What it does |
 |---|---|---|---|---|
-| `Level` | yes | | `ERROR`, `INFO` or `DEBUG` | The lowest level logged. `DEBUG` is verbose, including every command sent to the modem. |
+| `Level` | yes | | `ERROR`, `WARN`, `INFO` or `DEBUG` | The lowest level logged. `INFO` says what the gateway did, a line or two per transmission; `DEBUG` adds the detail behind it. See [logging.md](logging.md). |
 | `Root` | no | empty | A file name, without `.log` | If set, the log goes to `Path/Root.log` (appended) instead of standard error. Leave empty under systemd or OpenRC, which collect standard error. |
 | `Path` | no | empty | A directory | Directory for the `Root` log file. Used only when `Root` is set. |
 

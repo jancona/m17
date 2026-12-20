@@ -102,7 +102,7 @@ func (g *Gateway) enqueue(send func() error, p m17.Packet) error {
 	case g.packetQueue <- send:
 		return nil
 	default:
-		log.Printf("[ERROR] Packet queue full; dropping packet %s", p)
+		log.Printf("[WARN] Packet queue full; dropping a packet from %s", p.LSF.Summary())
 		return nil
 	}
 }
