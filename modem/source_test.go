@@ -85,8 +85,8 @@ func TestPacketSource(t *testing.T) {
 	}
 }
 
-// An underrun says in words which frame of whose stream came late. Another
-// write error keeps its own text.
+// An underrun says in words which frame of whose stream came late, and the
+// stream's end sums them up. Another write error keeps its own text.
 func TestSX1255WriteErrorLog(t *testing.T) {
 	tests := []struct {
 		name string
@@ -94,7 +94,7 @@ func TestSX1255WriteErrorLog(t *testing.T) {
 		want string
 	}{
 		{"underrun", fmt.Errorf("ioctl write failed: %w", syscall.EPIPE),
-			"[WARN] SX1255 transmit buffer ran dry: frame 0001 of stream 1234 from N0CALL (M17-KCW A) came late"},
+			"[DEBUG] SX1255 transmit buffer ran dry: frame 0001 of stream 1234 from N0CALL (M17-KCW A) came late"},
 		{"other", fmt.Errorf("ioctl write failed: %w", syscall.EIO),
 			"[WARN] SX1255 playback write error at frame 0001 of stream 1234 from N0CALL (M17-KCW A), recovering: ioctl write failed: input/output error"},
 	}
@@ -117,8 +117,15 @@ func TestSX1255WriteErrorLog(t *testing.T) {
 			if !strings.Contains(s, tt.want) {
 				t.Errorf("want %q in:\n%s", tt.want, s)
 			}
-			if tt.name == "underrun" && strings.Contains(s, "write error") {
-				t.Errorf("an underrun logged as a write error:\n%s", s)
+			if tt.name == "underrun" {
+				if strings.Contains(s, "write error") {
+					t.Errorf("an underrun logged as a write error:\n%s", s)
+				}
+				// Summed up once the stream ends
+				const sum = "[INFO] SX1255 stream 1234 from N0CALL (M17-KCW A): the transmit buffer ran dry once, when frames came late"
+				if !strings.Contains(s, sum) {
+					t.Errorf("want %q in:\n%s", sum, s)
+				}
 			}
 		})
 	}

@@ -22,7 +22,7 @@ type DiscordModule struct {
 
 func NewDiscordModule(name byte, server *inet.Server, channelName string, webhookURL string, botToken string) (*DiscordModule, error) {
 	// The webhook URL and bot token are credentials: never log them.
-	log.Printf("[DEBUG] NewDiscordModule(%s, %s)", string(name), channelName)
+	log.Printf("[DEBUG] Discord module %s: channel %s", string(name), channelName)
 	m := DiscordModule{
 		name:   name,
 		server: server,
@@ -51,7 +51,6 @@ func (m *DiscordModule) Name() byte {
 }
 
 func (m *DiscordModule) HandlePacket(p m17.Packet) error {
-	log.Printf("[DEBUG] Received packet: %s", p.String())
 	if p.Type != m17.PacketTypeSMS {
 		return nil
 	}
@@ -72,19 +71,11 @@ func escapeMentions(text string) string {
 }
 
 func (m *DiscordModule) HandleStreamDatagram(sd m17.StreamDatagram) error {
-	log.Printf("[DEBUG] Ignoring StreamDatagram: %v", sd)
 	return nil
 }
 
 func (m *DiscordModule) recvMessage(nick string, text string) {
 	log.Printf("[DEBUG] Received nick: %s, message: %s", nick, text)
-	// member, err := m.session.GuildMembersSearch(m.session.State.Guilds[0].ID, nick, 1)
-	// if err != nil {
-	// 	log.Printf("[ERROR] GuildMember: %v", err)
-	// }
-	// log.Printf("[DEBUG] member: %v", member)
-	// log.Printf("[DEBUG] member: %v", member[0].DisplayName())
-	// nick = strings.ToUpper(member[0].DisplayName())
 	nick = strings.ToUpper(nick)
 	loc := m17.CallsignRegex.FindStringIndex(nick)
 	if loc == nil || loc[1] == 0 {

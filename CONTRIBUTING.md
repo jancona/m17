@@ -28,6 +28,7 @@ What helps a pull request along:
 - **Keep it to one change.** Separate fixes are easier to review and test as separate PRs.
 - **Make the logic testable without hardware** where you can. For example, ALSA device selection is a plain function over a list of devices, so its rules have table-driven tests.
 - **Run `gofmt`, `go vet` and `go test ./...`.**
+- **Log at the right level.** [docs/logging.md](docs/logging.md) says what each level is for, and what not to log at DEBUG.
 - **Update the sample config and docs** when behavior or settings change.
 
 ## Protocol changes

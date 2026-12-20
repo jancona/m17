@@ -43,7 +43,7 @@ type ircUser struct {
 }
 
 func NewIRCModule(name byte, server *inet.Server, serverName string, port uint, useTLS bool, serverPassword string) (*IRCModule, error) {
-	log.Printf("[DEBUG] NewIRCModule(%s, %s, %d, %v)", string(name), serverName, port, useTLS)
+	log.Printf("[DEBUG] IRC module %s: server %s:%d, TLS %v", string(name), serverName, port, useTLS)
 	m := IRCModule{
 		name:           name,
 		server:         server,
@@ -66,7 +66,6 @@ func (m *IRCModule) Name() byte {
 // HandlePacket queues p to be sent to IRC. It runs on the reflector's
 // receive loop, so it never waits: when the queue is full, p is dropped.
 func (m *IRCModule) HandlePacket(p m17.Packet) error {
-	log.Printf("[DEBUG] Received packet: %s", p.String())
 	select {
 	case m.queue <- p:
 	default:
@@ -106,7 +105,6 @@ func ircTargetAllowed(dst string) bool {
 }
 
 func (m *IRCModule) HandleStreamDatagram(sd m17.StreamDatagram) error {
-	log.Printf("[DEBUG] Ignoring StreamDatagram: %v", sd)
 	return nil
 }
 
@@ -139,7 +137,6 @@ func (m *IRCModule) getIRCUser(callsign string) *ircUser {
 	// u.conn.AddConnectCallback(func(e ircmsg.Message) {})
 	// u.conn.AddCallback("JOIN", func(e ircmsg.Message) {}) // TODO try to rejoin if we *don't* get this
 	u.conn.AddCallback("PRIVMSG", func(e ircmsg.Message) {
-		log.Printf("[DEBUG] PRIVMSG callback: %#v", e)
 		if len(e.Params) < 2 {
 			return
 		}

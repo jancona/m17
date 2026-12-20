@@ -147,6 +147,10 @@ type SX1255 struct {
 	duplex       bool
 	rxMutedUntil atomic.Int64
 
+	// txUnderruns counts the playback buffer running dry, for the summary of
+	// the stream or packet being transmitted.
+	txUnderruns atomic.Int32
+
 	// TX DSP state — persists across writeSymbols calls within a transmission
 	txMod       *BasebandModulator
 	txResampler *RationalResampler
@@ -383,7 +387,6 @@ func (m *SX1255) Start() error {
 // and exits, so leaving the chip in its post-reset default state is the point.
 // Anything that wants a working radio afterwards should call configure().
 func (m *SX1255) Reset() error {
-	log.Print("[DEBUG] SX1255 modem Reset()")
 	// sx1255Init begins with a hardware reset, so calling sx1255Reset first
 	// would reset the chip twice.
 	return m.sx1255Init()
@@ -391,7 +394,6 @@ func (m *SX1255) Reset() error {
 
 // Close shuts down the SX1255 modem, releasing all resources.
 func (m *SX1255) Close() error {
-	log.Print("[DEBUG] SX1255 modem Close()")
 	m.stopTX()
 	m.sx1255EnableRX(false)
 	m.sx1255EnableTX(false)
@@ -431,7 +433,7 @@ func (m *SX1255) startTX(txState int) (bool, error) {
 	for m.txState != txIdleSX1255 {
 		m.txCond.Wait() // blocks until Broadcast()
 	}
-	log.Printf("[DEBUG] SX1255 startTX()")
+	log.Printf("[DEBUG] SX1255 TX on")
 
 	// Return the ALSA playback device to PREPARED for a fresh transmission.
 	// The stream state may be stale if time has passed since the last TX (or
@@ -488,7 +490,7 @@ func (m *SX1255) stopTX() {
 	}
 	m.txState = txIdleSX1255
 	m.txCond.Broadcast() // wake all waiting start() calls
-	log.Print("[DEBUG] SX1255 stopTX()")
+	log.Print("[DEBUG] SX1255 TX off")
 
 	// Drain waits for all buffered samples to play out, then the stream
 	// transitions to SETUP state — ready for a clean Prepare() next time.
@@ -529,7 +531,6 @@ func (m *SX1255) rxMuted() bool {
 
 // TransmitPacket sends a packet over RF.
 func (m *SX1255) TransmitPacket(p m17.Packet) error {
-	log.Printf("[DEBUG] SX1255 TransmitPacket: %v", p)
 	_, err := m.startTX(txPacketSX1255)
 	defer m.stopTX()
 	if err != nil {
@@ -542,12 +543,17 @@ func (m *SX1255) TransmitPacket(p m17.Packet) error {
 	if err != nil {
 		return err
 	}
+	m.txUnderruns.Store(0)
 	err = m.sx1255WriteBursts(bursts, true, func() string { return "part of a packet " + packetSource(p.LSF) })
+	if n := m.txUnderruns.Swap(0); n > 0 {
+		// A packet's frames are all made before they are written, so only
+		// a busy CPU makes it late.
+		log.Printf("[WARN] SX1255 transmit buffer ran dry %s during a packet %s: the gateway fell behind",
+			times(n), packetSource(p.LSF))
+	}
 	if err != nil {
 		return fmt.Errorf("failed to send packet: %w", err)
 	}
-
-	log.Printf("[DEBUG] SX1255 Finished TransmitPacket")
 	return nil
 }
 
@@ -564,24 +570,22 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	// receivers start the new one from its LSF, not from the LICH, and
 	// don't see its frame numbers jump backwards.
 	handover := !firstFrame && sd.StreamID != m.txStreamID
-	m.txStreamID = sd.StreamID
 	if handover {
-		log.Printf("[DEBUG] SX1255 stream %04x takes over, sending EOT", sd.StreamID)
+		m.logUnderruns()
+		log.Printf("[DEBUG] SX1255 stream %04x takes over from %04x, sending EOT", sd.StreamID, m.txStreamID)
 	}
-	if firstFrame || handover {
-		log.Printf("[DEBUG] SX1255 Sending LSF for stream %x, lsf: %v", sd.StreamID, sd.LSF)
-	}
+	m.txStreamID = sd.StreamID
 	if firstFrame {
 		time.Sleep(10 * time.Millisecond) // TX PA settle time
-	}
-	if sd.LastFrame {
-		log.Printf("[DEBUG] SX1255 Sending EOT for stream %04x, fn %04x", sd.StreamID, sd.FrameNumber)
 	}
 
 	// [EOT,] [preamble, LSF,] stream frame[, EOT]
 	if firstFrame || handover {
 		m.txLICH = 0
 		m.txSource = streamSource(sd.LSF)
+		m.txUnderruns.Store(0)
+		log.Printf("[DEBUG] SX1255 transmitting stream %04x %s from frame %04x",
+			sd.StreamID, m.txSource, sd.FrameNumber&0x7fff)
 	}
 	bursts, err := streamFrameBursts(sd, firstFrame, handover, m.txLICH.next())
 	if err != nil {
@@ -597,7 +601,7 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	}
 
 	if sd.LastFrame {
-		log.Printf("[DEBUG] SX1255 Finished TransmitVoiceStream")
+		m.logUnderruns()
 		m.stopTX()
 		return nil
 	}
@@ -607,6 +611,16 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		m.txStallTimer.Reset(txStallSX1255)
 	}
 	return nil
+}
+
+// logUnderruns sums up, at INFO, the times the playback buffer ran dry
+// while the stream being transmitted was sent, if it did. Each time is
+// logged at DEBUG. Must be called with txStreamMutex held.
+func (m *SX1255) logUnderruns() {
+	if n := m.txUnderruns.Swap(0); n > 0 {
+		log.Printf("[INFO] SX1255 stream %04x %s: the transmit buffer ran dry %s, when frames came late",
+			m.txStreamID, m.txSource, times(n))
+	}
 }
 
 // endStalledStream ends a voice stream whose frames have stopped coming
@@ -627,8 +641,12 @@ func (m *SX1255) endStalledStream() {
 	if !streaming {
 		return
 	}
-	log.Printf("[INFO] SX1255 stream %04x %s stopped after frame %04x without a last frame; ending it with an EOT",
-		m.txStreamID, m.txSource, m.txLastFN&0x7fff)
+	dry := ""
+	if n := m.txUnderruns.Swap(0); n > 0 {
+		dry = fmt.Sprintf(" (the transmit buffer ran dry %s before that)", times(n))
+	}
+	log.Printf("[INFO] SX1255 stream %04x %s stopped after frame %04x without a last frame%s; ending it with an EOT",
+		m.txStreamID, m.txSource, m.txLastFN&0x7fff, dry)
 	// The playback buffer ran dry before the stall was noticed, so the device
 	// has underrun. Restart it before writing, rather than have the write fail
 	// and recover with a warning.

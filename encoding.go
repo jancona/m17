@@ -3,7 +3,6 @@ package m17
 import (
 	"errors"
 	"fmt"
-	"log"
 	"regexp"
 	"strings"
 )
@@ -215,7 +214,6 @@ func NormalizeCallsignModule(callsign string) string {
 	if callsign == "" {
 		return ""
 	}
-	old := callsign
 	callsign = strings.ToUpper(callsign)
 	l := len(callsign)
 	if callsign[0] != '#' || l > 9 {
@@ -223,6 +221,5 @@ func NormalizeCallsignModule(callsign string) string {
 			callsign = callsign[:l-1] + "         "[:9-l] + callsign[l-1:]
 		}
 	}
-	log.Printf("[DEBUG] normalized callsign %s to %s", old, callsign)
 	return callsign
 }

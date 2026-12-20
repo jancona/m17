@@ -98,7 +98,7 @@ func (g *Gateway) queueAnnouncement() {
 	case g.packetQueue <- g.announce:
 		g.announcementQueued = true
 	default:
-		log.Printf("[INFO] Packet queue full; dropping announcement %q", g.announcement)
+		log.Printf("[WARN] Packet queue full; dropping announcement %q", g.announcement)
 		g.announcement = nil
 	}
 }

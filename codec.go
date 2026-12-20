@@ -326,7 +326,6 @@ func ConvolutionalEncode(in []byte, puncturePattern PuncturePattern, finalBit by
 	}
 	p := 0
 	out := make([]Bit, 0, 2*len(unpackedBits))
-	// log.Printf("[DEBUG] len(in): %d, len(unpackedBits): %d, len(out): %d", len(in), len(unpackedBits), len(out))
 	ppLen := 1
 	if puncturePattern != nil {
 		ppLen = len(puncturePattern)
@@ -349,7 +348,6 @@ func ConvolutionalEncode(in []byte, puncturePattern PuncturePattern, finalBit by
 		p++
 		p %= ppLen
 	}
-	// log.Printf("[DEBUG] len(out): %d", len(out))
 
 	return out, nil
 }
@@ -420,7 +418,6 @@ func (v *ViterbiDecoder) DecodePunctured(puncturedSoftBits []SoftBit, puncturePa
 }
 
 func (v *ViterbiDecoder) decode(softBits []SoftBit) ([]byte, uint32) {
-	// log.Printf("[DEBUG] decode() len(softBits): %d, softBits: %#v", len(softBits), softBits)
 	v.Init(len(softBits))
 	// The encoder starts in state 0 (four leading zero bits, as
 	// ConvolutionalEncode does). Paths from any other state are not
@@ -435,13 +432,11 @@ func (v *ViterbiDecoder) decode(softBits []SoftBit) ([]byte, uint32) {
 	for i := 0; i < len(softBits); i += 2 {
 		sb0 := softBits[i]
 		sb1 := softBits[i+1]
-		// log.Printf("[DEBUG] decode i: %d", i)
 		v.decodeBit(sb0, sb1, pos)
 		pos++
 	}
 
 	out, e := v.chainback(pos, len(softBits)/2)
-	// log.Printf("[DEBUG] decode() return len(out): %d, out: %#v, e: %d", len(out), out, e)
 	return out, e
 }
 
@@ -453,7 +448,6 @@ const startPenalty = 1 << 30
 func (v *ViterbiDecoder) decodeBit(sb0, sb1 SoftBit, pos int) {
 	for i := 0; i < ConvolutionStates/2; i++ {
 		metric := absDiff(costTable0[i], sb0) + absDiff(costTable1[i], sb1)
-		// log.Printf("[DEBUG] i: %d, sb0: %f, sb1: %f, metric: %f", i, sb0, sb1, metric)
 
 		m0 := v.prevMetrics[i] + metric
 		m1 := v.prevMetrics[i+ConvolutionStates/2] + (0x1FFFE - metric)
@@ -508,10 +502,8 @@ func (v *ViterbiDecoder) chainback(pos, l int) ([]byte, uint32) {
 		bitPos--
 		pos--
 		bit := v.history[pos] & (1 << (state >> 4))
-		// log.Printf("[DEBUG] chainback pos: %d, bitPos: %d, v.history[pos]: %x, 1 << (state >> 4)): %x, bit: %x", pos, bitPos, v.history[pos], (1 << (state >> 4)), bit)
 		state >>= 1
 		if bit != 0 && bitPos/8 < len(out) {
-			// log.Printf("[DEBUG] chainback pos: %d, bitPos: %d", pos, bitPos)
 			state |= 0x80
 			out[bitPos/8] |= 1 << (7 - (bitPos % 8))
 		}

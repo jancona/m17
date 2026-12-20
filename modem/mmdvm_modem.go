@@ -211,7 +211,7 @@ func NewMMDVM(
 // open opens the port and sets the modem up: version, frequencies, config
 // and M17 mode.
 func (m *MMDVM) open() error {
-	log.Printf("[DEBUG] Opening modem")
+	log.Printf("[DEBUG] Opening MMDVM modem")
 	p, err := m.openPort()
 	if err != nil {
 		return fmt.Errorf("modem open: %w", err)
@@ -371,50 +371,43 @@ func (m *MMDVM) modemReceive() {
 				break
 			}
 		} else {
-			// log.Printf("[DEBUG] modemReceive getReponse(): %x", responseType)
 			switch responseType {
 			case mmdvmM17LinkSetup:
-				// log.Printf("[DEBUG] Received M17 LSF: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.LSFSync, sb)
 			case mmdvmM17Stream:
-				// log.Printf("[DEBUG] Received M17 Stream frame: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.StreamSync, sb)
 			case mmdvmM17Packet:
-				// log.Printf("[DEBUG] Received M17 Packet frame: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.PacketSync, sb)
 			case mmdvmM17EOT:
-				// log.Printf("[DEBUG] Received M17 EOT: [% 02x]", buf)
 				sb := bytesToSoftBits(buf[3 : 46+3])
 				m.frameSink(m17.EOTMarker, sb)
 			case mmdvmM17Lost:
-				// log.Printf("[DEBUG] Received M17 Lost: [% 02x]", buf)
 				// The board lost the signal without an EOT. Without this
 				// a stream whose frames stop (a false LSF from noise, a
 				// station that fades) never ends: the decoder's timeout
 				// counts frames, and none come.
 				m.frameSink(m17.SyncLost, nil)
 			case mmdvmGetStatus:
-				// log.Printf("[DEBUG] Received Get Status: [% 02x]", buf)
 				switch m.protocolVersion {
 				case 1:
 					adcOverflow := (buf[2] & 0x02) == 0x02
 					if adcOverflow {
-						log.Print("[ERROR] MMDVM ADC levels have overflowed")
+						log.Print("[WARN] MMDVM ADC levels have overflowed")
 					}
 					rxOverflow := (buf[2] & 0x04) == 0x04
 					if rxOverflow {
-						log.Print("[ERROR] MMDVM RX buffer has overflowed")
+						log.Print("[WARN] MMDVM RX buffer has overflowed")
 					}
 					txOverflow := (buf[2] & 0x08) == 0x08
 					if txOverflow {
-						log.Print("[ERROR] MMDVM TX buffer has overflowed")
+						log.Print("[WARN] MMDVM TX buffer has overflowed")
 					}
 					dacOverflow := (buf[2] & 0x20) == 0x20
 					if dacOverflow {
-						log.Print("[ERROR] MMDVM DAC levels have overflowed")
+						log.Print("[WARN] MMDVM DAC levels have overflowed")
 					}
 					if len(buf) > 10 {
 						m.setSpace(buf[10])
@@ -424,19 +417,19 @@ func (m *MMDVM) modemReceive() {
 				case 2:
 					adcOverflow := (buf[1] & 0x02) == 0x02
 					if adcOverflow {
-						log.Print("[ERROR] MMDVM ADC levels have overflowed")
+						log.Print("[WARN] MMDVM ADC levels have overflowed")
 					}
 					rxOverflow := (buf[1] & 0x04) == 0x04
 					if rxOverflow {
-						log.Print("[ERROR] MMDVM RX buffer has overflowed")
+						log.Print("[WARN] MMDVM RX buffer has overflowed")
 					}
 					txOverflow := (buf[1] & 0x08) == 0x08
 					if txOverflow {
-						log.Print("[ERROR] MMDVM TX buffer has overflowed")
+						log.Print("[WARN] MMDVM TX buffer has overflowed")
 					}
 					dacOverflow := (buf[1] & 0x20) == 0x20
 					if dacOverflow {
-						log.Print("[ERROR] MMDVM DAC levels have overflowed")
+						log.Print("[WARN] MMDVM DAC levels have overflowed")
 					}
 					m.setSpace(buf[9])
 				}
@@ -448,7 +441,6 @@ func (m *MMDVM) modemReceive() {
 				log.Printf("[DEBUG] Received Serial Data: [% 02x]", buf)
 			case mmdvmACK:
 				// ignore
-				// log.Printf("[DEBUG] Received ACK: [% 02x]", buf)
 			case mmdvmNAK:
 				log.Printf("[WARN] Modem run getReponse() received a NAK, command: %02x, reason: %d", buf[0], buf[1])
 			case mmdvmDebug1, mmdvmDebug2, mmdvmDebug3, mmdvmDebug4, mmdvmDebug5, mmdvmDebugDump:
@@ -834,7 +826,6 @@ func (m *MMDVM) setProtocol1Config() error {
 
 	cmd[25] = byte(m.config.m17TXHang)
 
-	// log.Printf("[DEBUG] cmd: [% x]", cmd)
 	_, err := m.getPort().Write(cmd)
 	if err != nil {
 		return fmt.Errorf("error writing SetConfig cmd: %w", err)
@@ -845,7 +836,6 @@ func (m *MMDVM) setProtocol1Config() error {
 }
 
 func (m *MMDVM) setProtocol2Config() error {
-	// log.Printf("[DEBUG] setProtocol2Config()")
 	cmd := make([]byte, 40)
 
 	cmd[0] = mmdvmFrameStart
@@ -948,7 +938,6 @@ func (m *MMDVM) setProtocol2Config() error {
 	// ax25PPersist
 	cmd[34] = 0x80
 
-	// log.Printf("[DEBUG] cmd: [% x]", cmd)
 	_, err := m.getPort().Write(cmd)
 	if err != nil {
 		return fmt.Errorf("error writing SetConfig cmd: %w", err)
@@ -1040,7 +1029,6 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 			log.Printf("[DEBUG] getResponse expected mmdvmFrameStart, got 0x%x", buffer[offset])
 			return responseType, nil, ErrMMDVMReadTimeout
 		}
-		// log.Printf("[DEBUG] Modem mmdvmSerialStateStart read 0x%x", buffer[offset])
 		state = mmdvmSerialStateLength1
 		offset++
 		length = 1
@@ -1056,7 +1044,6 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 			log.Printf("[DEBUG] mmdvmSerialStateLength1 read timeout")
 			return responseType, nil, ErrMMDVMReadTimeout
 		}
-		// log.Printf("[DEBUG] Modem mmdvmSerialStateLength1 read %d", buffer[offset])
 		length = int(buffer[offset])
 		offset++
 		if length == 0 {
@@ -1092,7 +1079,6 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 			return responseType, nil, ErrMMDVMReadTimeout
 		}
 		responseType = buffer[offset]
-		// log.Printf("[DEBUG] Modem mmdvmSerialStateType read 0x%x", buffer[offset])
 		offset++
 		state = mmdvmSerialStateData
 	}
@@ -1112,7 +1098,6 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 		}
 	}
 	buffer = buffer[offset:length]
-	// log.Printf("[DEBUG] getResponse() responseType: 0x%x, buffer: [% x], len: %d, err: %v", responseType, buffer, len(buffer), err)
 	return responseType, buffer, err
 }
 
@@ -1122,13 +1107,11 @@ func (m *MMDVM) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 
 // Reset the modem
 func (m *MMDVM) Reset() error {
-	log.Print("[DEBUG] modem Reset()")
 	return nil
 }
 
 // Close the modem
 func (m *MMDVM) Close() error {
-	log.Print("[DEBUG] modem Close()")
 	m.setExit(true)
 	// sendCmds stays open: a reflector frame can still be on its way
 	// through the transmit path, and a send on a closed channel panics.
@@ -1137,7 +1120,6 @@ func (m *MMDVM) Close() error {
 }
 
 func (m *MMDVM) TransmitPacket(p m17.Packet) error {
-	log.Printf("[DEBUG] TransmitPacket: %v", p)
 	var bits []m17.Bit
 
 	err := m.transmitLSF(*p.LSF)
@@ -1230,7 +1212,6 @@ func (m *MMDVM) txQueueEmpty() bool {
 }
 
 func (m *MMDVM) transmitLSF(lsf m17.LSF) error {
-	// log.Printf("[DEBUG] transmitLSF: %s", lsf)
 	bits, err := generateLSFBits(lsf)
 	if err != nil {
 		return fmt.Errorf("failed to generate LSF bits: %w", err)
@@ -1240,7 +1221,6 @@ func (m *MMDVM) transmitLSF(lsf m17.LSF) error {
 }
 
 func (m *MMDVM) TransmitVoiceStream(sd m17.StreamDatagram) error {
-	log.Printf("[DEBUG] TransmitVoiceStream id: %04x, fn: %04x, last: %v", sd.StreamID, sd.FrameNumber, sd.LastFrame)
 	var bits []m17.Bit
 	var err error
 	// A stream starts with its LSF, whatever its first frame number: the
@@ -1250,6 +1230,8 @@ func (m *MMDVM) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	// new one from its LSF, not from the LICH, and don't see its frame
 	// numbers jump backwards.
 	if sd.LSF != nil && (!m.txStreamOpen || sd.StreamID != m.txStreamID) {
+		log.Printf("[DEBUG] MMDVM transmitting stream %04x %s from frame %04x",
+			sd.StreamID, streamSource(sd.LSF), sd.FrameNumber&0x7fff)
 		if m.txStreamOpen && time.Since(m.lastTXData) < streamHandoverWindowMMDVM {
 			log.Printf("[DEBUG] Stream %04x takes over from %04x, sending EOT", sd.StreamID, m.txStreamID)
 			time.Sleep(time.Until(m.lastTXData.Add(m17.FrameTime)))
@@ -1286,7 +1268,6 @@ func (m *MMDVM) TransmitVoiceStream(sd m17.StreamDatagram) error {
 
 func (m *MMDVM) writeBits(typ byte, bits []m17.Bit) {
 	buf := packBits(bits)
-	// log.Printf("[DEBUG] writeBits type: %02x, len: %d, buf: % 02x", typ, len(buf), buf)
 	cmd := []byte{mmdvmFrameStart, byte(4 + len(buf)), typ, 0}
 	cmd = append(cmd, buf...)
 	m.sendToModem(cmd)
@@ -1302,7 +1283,6 @@ func (m *MMDVM) writePreamble() {
 }
 
 func (m *MMDVM) writeEOT() {
-	// log.Printf("[DEBUG] writeEOT")
 	var buf []byte
 	for i := 0; i < m17.BytesPerFrame/len(m17.EOTMarkerBytes); i++ {
 		buf = append(buf, m17.EOTMarkerBytes...)
@@ -1452,6 +1432,5 @@ func (m *MMDVM) decrementSpace() int {
 }
 
 func (m *MMDVM) Start() error {
-	log.Printf("[DEBUG] Start()")
 	return nil
 }

@@ -39,3 +39,11 @@ func lsfOrigin(lsf *m17.LSF) string {
 	}
 	return "local"
 }
+
+// times is n as a count of times, for the log: "once", "2 times".
+func times[N ~int | ~int32](n N) string {
+	if n == 1 {
+		return "once"
+	}
+	return fmt.Sprintf("%d times", n)
+}

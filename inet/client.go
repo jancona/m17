@@ -162,7 +162,7 @@ func NewClient(name string, server string, port uint, module string, callsign st
 		streamHandler:   streamHandler,
 		events:          events,
 		pingTimer: time.AfterFunc(pingTimeout, func() {
-			log.Printf("[DEBUG] No PINGs received in > %v. Disconnected.", pingTimeout)
+			log.Printf("[INFO] Lost reflector %s: no PING for %v; relinking", r.Name, pingTimeout)
 			r.pingTimer.Stop()
 			r.setConnected(false)
 			r.stopProbe()
@@ -173,16 +173,13 @@ func NewClient(name string, server string, port uint, module string, callsign st
 			for !r.isConnected() && retryCount < maxRetries && !r.closed.Load() {
 				// Close connection before retrying
 				r.closeConn()
-				if r.running.Load() {
-					log.Printf("[DEBUG] Waiting for handler to stop...")
-				}
 				for r.running.Load() {
 					time.Sleep(100 * time.Millisecond)
 				}
 				time.Sleep(time.Duration(retryCount*5) * time.Second)
 				err := r.Connect()
 				if err != nil {
-					log.Printf("[ERROR] Connection retry error: %v", err)
+					log.Printf("[INFO] Relinking to reflector %s: %v", r.Name, err)
 				}
 				retryCount++
 				// Wait for connection ACKN
@@ -259,8 +256,6 @@ func (r *Client) redial() {
 func (r *Client) start() {
 	if err := r.sendCONN(); err != nil {
 		log.Printf("[DEBUG] %v; will resend", err)
-	} else {
-		log.Printf("[DEBUG] Sent connect to %s %s:%d", r.Name, r.Server, r.Port)
 	}
 	go r.handle(r.socket())
 }
@@ -322,7 +317,6 @@ func (r *Client) closeConn() error {
 }
 
 func (r *Client) Close() error {
-	log.Print("[DEBUG] Client.Close()")
 	r.closed.Store(true)
 	r.running.Store(false)
 	r.pingTimer.Stop()
@@ -369,29 +363,25 @@ func (r *Client) handle(conn *net.UDPConn) {
 				}
 				continue
 			case errors.Is(err, net.ErrClosed):
-				log.Printf("[DEBUG] Client.Handle(): connection closed")
+				log.Printf("[DEBUG] Reflector connection closed")
 				r.running.Store(false)
 			default:
 				// A UDP socket reports "connection refused" when nothing
 				// was listening for an earlier datagram. Keep going: the
 				// reflector may be starting up.
-				log.Printf("[DEBUG] Client.Handle(): error reading from UDP: %v; retrying", err)
+				log.Printf("[DEBUG] Error reading from reflector: %v; retrying", err)
 				time.Sleep(time.Second)
 				continue
 			}
 			break
 		}
 		buffer = buffer[:l]
-		// log.Printf("[DEBUG] Packet received, len: %d:\n%#v\n%s\n", l, buffer, string(buffer[:4]))
 		if l < 4 {
 			// too short
 			log.Printf("[DEBUG] Short message received from reflector: [% 02x]", buffer)
 			continue
 		}
 		magic := string(buffer[0:4])
-		// if magic != "PING" {
-		// 	log.Printf("[DEBUG] Packet received, len: %d:\n%#v\n%s\n", l, buffer, string(buffer[:4]))
-		// }
 		switch magic {
 		case m17.MagicACKN:
 			r.setLinkState(true, false)
@@ -399,7 +389,7 @@ func (r *Client) handle(conn *net.UDPConn) {
 			unanswered = 0
 			r.event(EventConnect)
 			r.pingTimer.Reset(pingTimeout)
-			log.Printf("[DEBUG] Received ACKN")
+			log.Printf("[INFO] Reflector %s accepted the link (ACKN)", r.Name)
 			if r.ProbeReflector {
 				r.startProbe()
 			}
@@ -428,13 +418,11 @@ func (r *Client) handle(conn *net.UDPConn) {
 			r.pingTimer.Reset(pingTimeout)
 			// case magicINFO:
 		case m17.MagicM17Stream: // M17 voice stream
-			// log.Printf("[DEBUG] stream buffer: % 2x", buffer)
 			if r.streamHandler != nil {
 				sd, err := m17.NewStreamDatagramFromBytes(buffer)
 				if err != nil {
 					log.Printf("[INFO] Dropping bad stream datagram: %v", err)
 				} else {
-					// log.Printf("[DEBUG] Receive StreamDatagram: %s", sd)
 					r.streamHandler(sd)
 				}
 			}
@@ -448,7 +436,6 @@ func (r *Client) handle(conn *net.UDPConn) {
 				if r.probeReply(p) || r.packetHandler == nil {
 					continue
 				}
-				// log.Printf("[DEBUG] Received packet from reflector. buffer: % 02x, buffer len: %d, p: %v", buffer[4:], len(buffer[4:]), p)
 				r.packetHandler(p)
 			}
 		}
@@ -502,7 +489,7 @@ func (r *Client) sendProbe(probe *m17.Probe) {
 	r.probeTimer = time.AfterFunc(ProbeInterval, func() { r.sendProbe(probe) })
 	r.probeMu.Unlock()
 	if err := r.SendPacket(probe.Packet(*r.encodedCallsign)); err != nil {
-		log.Printf("[ERROR] Sending PARROT probe: %v", err)
+		log.Printf("[INFO] Sending PARROT probe: %v", err)
 	}
 }
 
@@ -539,7 +526,6 @@ func (r *Client) SendPacket(p m17.Packet) error {
 	cmd := make([]byte, 0, m17.MagicLen+len(b))
 	cmd = append(cmd, []byte(m17.MagicM17Packet)...)
 	cmd = append(cmd, b...)
-	// log.Printf("[DEBUG] p: %#v, cmd: %#v", p, cmd)
 
 	_, err := r.write(cmd)
 	if err != nil {
@@ -549,7 +535,6 @@ func (r *Client) SendPacket(p m17.Packet) error {
 }
 
 func (r *Client) SendStream(sd m17.StreamDatagram) error {
-	// log.Printf("[DEBUG] Send StreamDatagram: %s", sd)
 	_, err := r.write(sd.ToBytes())
 	if err != nil {
 		return fmt.Errorf("error sending stream message: %w", err)
@@ -562,7 +547,7 @@ func (r *Client) sendCONN() error {
 	copy(cmd, []byte(m17.MagicCONN))
 	copy(cmd[4:10], r.encodedCallsign[:])
 	cmd[10] = r.Module
-	log.Printf("[DEBUG] Sending CONN callsign: %s, module %s, cmd: %#v", r.callsign, string(r.Module), cmd)
+	log.Printf("[DEBUG] Sending CONN as %s, module %s", r.callsign, string(r.Module))
 	_, err := r.write(cmd)
 	if err != nil {
 		return fmt.Errorf("error sending CONN: %w", err)
@@ -570,7 +555,6 @@ func (r *Client) sendCONN() error {
 	return nil
 }
 func (r *Client) sendPONG() error {
-	// log.Print("[DEBUG] Sending PONG")
 	cmd := make([]byte, 10)
 	copy(cmd, []byte(m17.MagicPONG))
 	copy(cmd[4:10], r.encodedCallsign[:])
@@ -584,7 +568,7 @@ func (r *Client) sendDISC() error {
 	cmd := make([]byte, 10)
 	copy(cmd, []byte(m17.MagicDISC))
 	copy(cmd[4:10], r.encodedCallsign[:])
-	log.Printf("[DEBUG] Sending DISC cmd: %#v", cmd)
+	log.Printf("[DEBUG] Sending DISC")
 	_, err := r.write(cmd)
 	if err != nil {
 		return fmt.Errorf("error sending DISC: %w", err)

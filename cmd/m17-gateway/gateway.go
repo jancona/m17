@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/jancona/m17/inet"
+	"github.com/jancona/m17/logfilter"
 	"github.com/jancona/m17/mqttstatus"
 
-	"github.com/hashicorp/logutils"
 	"github.com/jancona/m17"
 	"github.com/jancona/m17/modem"
 	"gopkg.in/ini.v1"
@@ -90,7 +90,7 @@ func loadConfig(iniFile string, inFile string, outFile string) (config, error) {
 	log.Printf("[INFO] Loading settings from '%s'", iniFile)
 	cfg, err := ini.Load(iniFile)
 	if err != nil {
-		log.Fatalf("Fail to read config from %s: %v", iniFile, err)
+		log.Fatalf("[ERROR] Fail to read config from %s: %v", iniFile, err)
 	}
 	return parseConfig(cfg, inFile, outFile, false)
 }
@@ -105,7 +105,7 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 	if !filepath.IsAbs(audioDir) {
 		exe, err := os.Executable()
 		if err != nil {
-			log.Fatalf("Unable to find executable location: %v", err)
+			log.Fatalf("[ERROR] Unable to find executable location: %v", err)
 		}
 		audioDir = filepath.Join(filepath.Dir(exe), audioDir)
 	}
@@ -193,8 +193,8 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 		reflectorModule = ""
 	}
 	var logLevelErr error
-	if logLevel != "ERROR" && logLevel != "INFO" && logLevel != "DEBUG" {
-		logLevelErr = fmt.Errorf("configured Log Level must be one of ERROR, INFO or DEBUG")
+	if !logfilter.Valid(logLevel) {
+		logLevelErr = fmt.Errorf("configured Log Level must be one of ERROR, WARN, INFO or DEBUG")
 	}
 
 	var symbolsInErr, symbolsOutErr error
@@ -316,7 +316,7 @@ func main() {
 	}
 	cfg, err := loadConfig(*configFile, *inArg, *outArg)
 	if err != nil {
-		log.Fatalf("Bad configuration: %v", err)
+		log.Fatalf("[ERROR] Bad configuration: %v", err)
 	}
 
 	if cfg.mqtt != nil {
@@ -339,19 +339,19 @@ func main() {
 	case "cc1200v2":
 		mdm, err = modem.NewCC1200(cfg.rxFrequency, cfg.txFrequency, int8(cfg.power), cfg.frequencyCorr, cfg.afc, cfg.modemCfg)
 		if err != nil {
-			log.Fatalf("Error creating CC1200 modem: %v", err)
+			log.Fatalf("[ERROR] Error creating CC1200 modem: %v", err)
 		}
 		log.Printf("[INFO] Connected to CC1200 modem on %s", cfg.modemCfg.Key("Port").String())
 	case "mmdvm":
 		mdm, err = modem.NewMMDVM(cfg.rxFrequency, cfg.txFrequency, cfg.frequencyCorr, cfg.afc, cfg.modemCfg, cfg.duplex)
 		if err != nil {
-			log.Fatalf("Error creating MMDVM modem: %v", err)
+			log.Fatalf("[ERROR] Error creating MMDVM modem: %v", err)
 		}
 		log.Printf("[INFO] Connected to MMDVM modem on %s", cfg.modemCfg.Key("Port").String())
 	case "sx1255":
 		mdm, err = modem.NewSX1255(cfg.rxFrequency, cfg.txFrequency, cfg.frequencyCorr, cfg.modemCfg, cfg.duplex)
 		if err != nil {
-			log.Fatalf("Error creating SX1255 modem: %v", err)
+			log.Fatalf("[ERROR] Error creating SX1255 modem: %v", err)
 		}
 		log.Printf("[INFO] Connected to SX1255 modem on %s", cfg.modemCfg.Key("SPIDevice").MustString("/dev/spidev0.0"))
 	case "dummy":
@@ -370,10 +370,9 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	log.Printf("[DEBUG] Creating gateway cfg: %#v, modem %#v", cfg, mdm)
 	g, err = NewGateway(cfg, mdm)
 	if err != nil {
-		log.Fatalf("Error creating Gateway: %v", err)
+		log.Fatalf("[ERROR] Error creating Gateway: %v", err)
 	}
 	defer g.Close()
 	g.Run()
@@ -387,15 +386,11 @@ func setupLogging(c config) {
 	if c.logRoot != "" {
 		logWriter, err = os.OpenFile(c.logPath+"/"+c.logRoot+".log", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0644)
 		if err != nil {
-			log.Fatalf("Error opening server output, exiting: %v", err)
+			log.Fatalf("[ERROR] Error opening server output, exiting: %v", err)
 		}
 	}
 
-	filter := &logutils.LevelFilter{
-		Levels:   []logutils.LogLevel{"DEBUG", "INFO", "ERROR"},
-		MinLevel: logutils.LogLevel(minLogLevel),
-		Writer:   logWriter,
-	}
+	filter := logfilter.New(minLogLevel, logWriter)
 	if c.mqtt != nil {
 		// The MQTT log writer has its own level ([MQTT] LogLevel)
 		log.SetOutput(io.MultiWriter(filter, c.mqtt.LogWriter()))
@@ -403,8 +398,6 @@ func setupLogging(c config) {
 		log.SetOutput(filter)
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	// log.SetFlags(0)
-	log.Print("[DEBUG] Debug is on")
 }
 
 // gatewayState is what the gateway is receiving. It says nothing about
@@ -535,7 +528,7 @@ func NewGateway(cfg config, modem modem.Modem) (*Gateway, error) {
 		}
 		g.Server = h.Server
 		g.Port = h.Port
-		log.Printf("[DEBUG] Connecting to %s, %s:%d, module %s", g.Name, g.Server, g.Port, g.Module)
+		log.Printf("[INFO] Linking to reflector %s module %s at %s:%d", g.Name, g.Module, g.Server, g.Port)
 		g.report().link(linkLinking, reasonStartup, g.Name, moduleByte(g.Module))
 		if err := inet.ValidateReflector(g.Name, g.Module); err != nil {
 			return nil, fmt.Errorf("error creating client: bad name/module: %v", err)
@@ -570,7 +563,6 @@ func (g *Gateway) transmitNetPacket(p m17.Packet) error {
 		log.Printf("[ERROR] Error transmitting packet: %v", err)
 		return err
 	}
-	// log.Printf("[DEBUG] received packet from server: %#v", p)
 	g.report().packet("network", &lsf, &p, 0)
 	g.report().gnss("network", &lsf)
 
@@ -580,7 +572,6 @@ func (g *Gateway) transmitNetPacket(p m17.Packet) error {
 func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	// Make a copy
 	lsf := *sd.LSF
-	// log.Printf("[DEBUG] Handle StreamDatagram id: %04x, lastStreamID: %04x, fn: %04x, last: %v", sd.StreamID, g.lastStreamID, sd.FrameNumber, sd.LastFrame)
 	// Shouldn't need the next line with modern reflectors
 	// sd.LSF.Dst = *callsignAll
 	// Replace META with Extended Callsign Data
@@ -616,14 +607,13 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 		}
 		g.voiceSent()
 	}
-	// log.Printf("[DEBUG] received voice stream data from server: %#v", sd)
 	g.netStreamMutex.Lock()
 	defer g.netStreamMutex.Unlock()
 	if !g.netStreamActive || g.lastStreamID != sd.StreamID {
 		if g.lastFrameTimer != nil {
 			g.lastFrameTimer.Stop()
 		}
-		log.Printf("[DEBUG] Start Internet voice stream: %s", sd)
+		log.Printf("[DEBUG] Reflector voice stream %04x from %s, from frame %04x", sd.StreamID, lsf.Summary(), sd.FrameNumber&0x7fff)
 		// Reported network voice never overlaps: end the report of the
 		// gateway's own transmission, which the stream is waiting for
 		g.endOwnReport(g.ownReport, -1)
@@ -648,7 +638,6 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	g.netLength.add(sd.FrameNumber)
 	g.report().gnss("network", &lsf)
 	if sd.LastFrame {
-		log.Printf("[DEBUG] End Internet voice stream: %s", sd)
 		g.report().voiceEnd("network", g.lastLSF, g.netLength.frames, 0, false)
 		g.lastFrameTimer.Stop()
 		g.clearNetStream()
@@ -665,7 +654,7 @@ func (g *Gateway) netStreamTimedOut(t *time.Timer) {
 		g.netStreamMutex.Unlock()
 		return
 	}
-	log.Printf("[DEBUG] Timed out Internet voice stream %04x", g.lastStreamID)
+	log.Printf("[DEBUG] Reflector voice stream %04x timed out: no frame for a second", g.lastStreamID)
 	g.report().voiceEnd("network", g.lastLSF, g.netLength.frames, 0, true)
 	g.clearNetStream()
 	g.netStreamMutex.Unlock()
@@ -734,7 +723,6 @@ func (g *Gateway) getState() gatewayState {
 }
 
 func (g *Gateway) setState(state gatewayState) {
-	// log.Printf("[DEBUG] setState(%v)", state)
 	g.stateMutex.Lock()
 	defer g.stateMutex.Unlock()
 	g.state = state
@@ -744,19 +732,17 @@ func (g *Gateway) receivedRFLSF(lsf m17.LSF, ber float64) error {
 	g.rxHeard()
 	if g.getState() == Idle &&
 		lsf.Type[1]&byte(m17.LSFTypeStream) == byte(m17.LSFTypeStream) {
+		log.Printf("[DEBUG] RF voice stream from %s", lsf.Summary())
 		g.report().voiceStart("rf", &lsf, false, ber)
 		g.rfLength = streamLength{}
 		g.report().gnss("rf", &lsf)
 		switch lsf.Dst.Callsign() {
 		case "/ECHO", "#ECHO":
-			log.Printf("[DEBUG] receivedRFLSF() Echo")
 			g.setState(Echo)
 			g.echoStreamStart()
 		case "/INFO", "#INFO":
-			log.Printf("[DEBUG] receivedRFLSF() Info")
 			g.setState(LocalCommand)
 		default:
-			log.Printf("[DEBUG] receivedRFLSF() RFStream: %s", lsf.Dst.Callsign())
 			// Decided once per stream, so that the probe finishing
 			// mid-stream cannot readdress it partway through.
 			g.rfToLegacy = g.inetClient != nil && g.inetClient.Legacy()
@@ -835,7 +821,6 @@ func (g *Gateway) receivedRFStreamEOT(lsf m17.LSF, sid, fn uint16, ber float64) 
 	state := g.getState()
 	// The over has ended, so the next one is received whether or not the
 	// gateway is still transmitting its answer to this one.
-	log.Printf("[DEBUG] receivedRFStreamEOT() setState(Idle)")
 	g.setState(Idle)
 	switch state {
 	case Echo:
@@ -847,16 +832,7 @@ func (g *Gateway) receivedRFStreamEOT(lsf m17.LSF, sid, fn uint16, ber float64) 
 			g.speak(func() error { return g.playMessage(msg...) })
 		}
 	}
-	// Aggregate decode quality over the whole stream. Logged here as well as to
-	// the dashboard because it is the one number to compare when tuning receive
-	// gain: lower is better, and it is objective in a way that "sounds better"
-	// is not.
-	//
-	// ber is the channel bit error rate before error correction: the share of
-	// received bits whose hard decision differed from the re-encoded decoded
-	// stream. It means the same for every modem, soft bits or hard.
-	log.Printf("[DEBUG] RF voice stream %04x ended at frame %04x, bit error rate %.2f%% before FEC",
-		sid, fn&0x7fff, ber)
+	log.Printf("[DEBUG] RF voice stream %04x ended at frame %04x", sid, fn&0x7fff)
 	// fn is the last frame's number, already counted, or the next one if the
 	// stream ended at an EOT marker without a frame flagged last
 	g.rfLength.add(fn)
@@ -876,13 +852,10 @@ func (g *Gateway) receivedRFPacket(lsf m17.LSF, payload []byte, ber float64) err
 	g.report().packet("rf", &lsf, &p, ber)
 	switch lsf.Dst.Callsign() {
 	case "/ECHO", "#ECHO":
-		log.Printf("[DEBUG] receivedRFPacket() Echo")
 		go g.echoPacket(p)
 	case "/INFO", "#INFO":
-		log.Printf("[DEBUG] receivedRFPacket() Info")
 		go g.infoPacket(p)
 	default:
-		log.Printf("[DEBUG] receivedRFPacket() packet dst: %s", lsf.Dst.Callsign())
 		if g.inetClient != nil && g.inetClient.Legacy() {
 			log.Printf("[INFO] Not sending packet to %s: legacy reflectors don't support packet mode", g.inetClient.Name)
 		} else if g.inetClient != nil {
@@ -938,13 +911,13 @@ func (g *Gateway) Run() {
 	g.modem.StartDecoding(d.DecodeFrame)
 	g.startAnnouncing()
 	// Run until we're terminated then clean up
-	log.Print("[DEBUG] client: Waiting for close signal")
+	log.Print("[INFO] Gateway running")
 	// wait for a close signal then clean up
 	cleanupDone := make(chan struct{})
 	signal.Notify(signalChan, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-signalChan
-		log.Print("[DEBUG] client: Received an interrupt, stopping...")
+		log.Print("[INFO] Interrupted; stopping")
 		// Cleanup goes here
 		close(cleanupDone)
 	}()
@@ -952,7 +925,6 @@ func (g *Gateway) Run() {
 }
 
 func (g *Gateway) Close() {
-	log.Print("[DEBUG] Gateway.Close()")
 	g.done = true
 	g.report().stopping()
 	if g.inetClient != nil {
@@ -972,7 +944,6 @@ func (g *Gateway) Close() {
 
 func (g *Gateway) echoPacket(p m17.Packet) error {
 	var err error
-	log.Printf("[DEBUG] echoPacket(%v)", p)
 	p.LSF.Dst = p.LSF.Src
 	p.LSF.Src = g.encodedCallsign
 	p.LSF.CalcCRC()
@@ -982,7 +953,6 @@ func (g *Gateway) echoPacket(p m17.Packet) error {
 
 func (g *Gateway) infoPacket(p m17.Packet) error {
 	var err error
-	log.Printf("[DEBUG] infoPacket(%v)", p)
 	p.LSF.Dst = p.LSF.Src
 	p.LSF.Src = g.encodedCallsign
 	p.LSF.CalcCRC()

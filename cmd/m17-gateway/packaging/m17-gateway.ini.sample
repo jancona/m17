@@ -42,8 +42,8 @@ Module=C
 ;AnnounceLinks=true
 
 [Log]
-; Logging levels: ERROR, INFO, DEBUG
-Level=DEBUG
+; Logging levels: ERROR, WARN, INFO, DEBUG (see docs/logging.md)
+Level=INFO
 
 [MQTT]
 ; Publish status over MQTT, in MMDVMHost's format (see

@@ -35,7 +35,6 @@ func (g *Gateway) loadAudioClips(audioDir string, callsign string) error {
 			}
 			if name == "speak" {
 				// speak.dat contains multiple words
-				log.Printf("[DEBUG] len(speak.dat): %d", len(contents))
 				fullname := filepath.Join(audioDir, "speak.index")
 				data, err := os.ReadFile(fullname)
 				if err != nil {
@@ -62,8 +61,6 @@ func (g *Gateway) loadAudioClips(audioDir string, callsign string) error {
 					// if err != nil {
 					// 	return  fmt.Errorf("unable reading index file field %s: %w", ifs[3], err)
 					// }
-					// log.Printf("[DEBUG] speak.list line: %s, start: %d, stop: %d", line, start, stop)
-					log.Printf("[DEBUG] Adding audioClips[%s]", speakWords[idx])
 					g.audioClips[speakWords[idx]] = padClip(contents[start*8 : (stop+1)*8])
 				}
 			} else {
@@ -92,7 +89,6 @@ func padClip(contents []byte) []byte {
 }
 
 func (g *Gateway) sayCallsign(callsign string) []byte {
-	log.Printf("[DEBUG] sayCallsign(%s)", callsign)
 	var contents []byte
 	first := false
 	gap := false
@@ -131,7 +127,7 @@ func (g *Gateway) sayCallsign(callsign string) []byte {
 
 // playMessage transmits an announcement. Call it through speak.
 func (g *Gateway) playMessage(msg ...string) error {
-	log.Printf("[DEBUG] playMessage(%q)", msg)
+	log.Printf("[DEBUG] Announcing %q", msg)
 	lsf, err := m17.NewLSF(m17.DestinationAll, g.encodedCallsign.Callsign(), m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
 	if err != nil {
 		return fmt.Errorf("unable to make LSF: %w", err)
@@ -147,7 +143,6 @@ func (g *Gateway) playMessage(msg ...string) error {
 	first := true
 	for _, word := range msg {
 		word = strings.ToLower(word)
-		log.Printf("[DEBUG] Sending audio clip for '%s'", word)
 		clip, ok := g.audioClips[word]
 		if !ok {
 			clip = g.sayCallsign(word)
@@ -175,7 +170,6 @@ func (g *Gateway) playMessage(msg ...string) error {
 }
 
 func (g *Gateway) sendSilence(sid uint16, fn *uint16, lsf m17.LSF, duration time.Duration) error {
-	log.Printf("[DEBUG] Sending %v of silence. sid: %x, fn: %x, lsf: %s", duration, sid, *fn, lsf)
 	for elapsed := time.Duration(0); elapsed < duration; elapsed += m17.FrameTime {
 		sd := m17.NewStreamDatagram(sid, *fn, &lsf, codec2silence3200)
 		err := g.modem.TransmitVoiceStream(sd)
@@ -189,11 +183,9 @@ func (g *Gateway) sendSilence(sid uint16, fn *uint16, lsf m17.LSF, duration time
 }
 
 func (g *Gateway) echoStreamStart() {
-	log.Printf("[DEBUG] echoStreamStart()")
 	g.echoStream = make([]m17.StreamDatagram, 0)
 }
 func (g *Gateway) echoStreamRecord(sd m17.StreamDatagram) {
-	// log.Printf("[DEBUG] echoStreamRecord(%v)", sd)
 	g.echoStream = append(g.echoStream, sd)
 }
 
@@ -202,7 +194,7 @@ func (g *Gateway) echoStreamRecord(sd m17.StreamDatagram) {
 func (g *Gateway) echoStreamEnd() {
 	recording := g.echoStream
 	g.echoStream = nil
-	log.Printf("[DEBUG] echoStreamEnd() %d frames", len(recording))
+	log.Printf("[DEBUG] Echoing %d frames", len(recording))
 	g.speak(func() error { return g.playEcho(recording) })
 }
 
@@ -223,7 +215,6 @@ func (g *Gateway) playEcho(recording []m17.StreamDatagram) error {
 			end := g.reportOwnVoice(lsf)
 			defer func() { end(sent) }()
 		}
-		// log.Printf("[DEBUG] playEcho id: %04x, fn: %04x, last: %v, payload: [% 02x]", sd.StreamID, sd.FrameNumber, sd.LastFrame, sd.Payload)
 		err := g.modem.TransmitVoiceStream(sd)
 		if err != nil {
 			return fmt.Errorf("unable to send echo frame: %w", err)
@@ -248,7 +239,7 @@ func (g *Gateway) speak(play func() error) {
 	defer g.ownVoiceMutex.Unlock()
 	if g.speaking {
 		if len(g.ownVoiceQueue) >= ownVoiceQueueLen {
-			log.Printf("[INFO] Too many echoes and announcements waiting; dropping one")
+			log.Printf("[WARN] Too many echoes and announcements waiting; dropping one")
 			return
 		}
 		g.ownVoiceQueue = append(g.ownVoiceQueue, play)

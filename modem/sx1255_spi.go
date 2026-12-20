@@ -419,7 +419,6 @@ func (m *SX1255) sx1255EnableRX(enable bool) error {
 }
 
 func (m *SX1255) sx1255EnableTX(enable bool) error {
-	log.Printf("[DEBUG] SX1255 enable TX: %v", enable)
 	txBits := byte(modeTXEnableSX1255 | modeDriverEnableSX1255)
 	if enable {
 		return m.sx1255SetMode(txBits, 0)

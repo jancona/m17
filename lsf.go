@@ -3,7 +3,6 @@ package m17
 import (
 	"encoding/binary"
 	"fmt"
-	"log"
 )
 
 type LSFType byte
@@ -169,7 +168,6 @@ func (l *LSF) ToBytes() []byte {
 	b = append(b, l.Type[:]...)
 	b = append(b, l.Meta[:]...)
 	b = append(b, l.CRC[:]...)
-	// log.Printf("[DEBUG] LSF.ToBytes(): %#v", b)
 
 	return b
 }
@@ -251,6 +249,16 @@ func (l *LSF) SetCAN(can byte) {
 	l.CalcCRC()
 }
 
+// Summary describes the LSF in one line, for the log: "N0CALL to #ALL,
+// stream, CAN 0". String is the whole of it, over many lines.
+func (l LSF) Summary() string {
+	t := "packet"
+	if l.LSFType() == LSFTypeStream {
+		t = "stream"
+	}
+	return fmt.Sprintf("%s to %s, %s, CAN %d", l.Src.Callsign(), l.Dst.Callsign(), t, l.CAN())
+}
+
 func (l LSF) String() string {
 	s := fmt.Sprintf(`{
 	Dst: %s
@@ -275,17 +283,12 @@ func (l LSF) String() string {
 	if l.EncryptionType() == 0 {
 		switch l.EncryptionSubtype() {
 		case 0x0: // Text Data
-			if l.Meta[0] != 0 {
-				log.Printf("[DEBUG] Received LSF Text Data")
-			}
 		case 0x1: // GNSS Position Data
-			log.Printf("[DEBUG] Received LSF GNSS Position Data")
 			g := l.GNSS()
 			if g != nil {
 				s += g.String()
 			}
 		case 0x2: // Extended Callsign Data
-			log.Printf("[DEBUG] Received LSF Extended Callsign Data")
 			e := l.ECD()
 			if e != nil {
 				s += e.String()
@@ -315,7 +318,6 @@ func NewGNSSFromMeta(meta [14]byte) *GNSS {
 	validity := meta[1] >> 4
 	if validity == 0 {
 		// Either there are no valid fields or this is V1 GNSS data
-		log.Printf("[DEBUG] Empty or V1 GNSS data: [% 02x]", meta)
 		return nil
 	}
 	g := GNSS{

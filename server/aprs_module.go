@@ -44,7 +44,7 @@ type aprsUser struct {
 }
 
 func NewAPRSModule(name byte, server *inet.Server, serverName string, callsign string, aprsSymbol string, staleTimeout time.Duration) (*APRSModule, error) {
-	log.Printf("[DEBUG] NewAPRSModule(%s, %s, %s)", string(name), serverName, callsign)
+	log.Printf("[DEBUG] APRS module %s: APRS-IS server %s, as %s", string(name), serverName, callsign)
 	if len(aprsSymbol) != 2 {
 		return nil, fmt.Errorf("Bad APRS symbol '%s'", aprsSymbol)
 	}
@@ -80,7 +80,7 @@ func (m *APRSModule) Name() byte {
 // Must be called with m.mu held.
 func (m *APRSModule) connect() error {
 	filter := m.buildFilter()
-	log.Printf("[DEBUG] Calling Dial(%s, %s, m17-bridge, 0.1, %s)", m.serverName+clientDefinedFilterPort, m.callsign, filter)
+	log.Printf("[DEBUG] Connecting to APRS-IS %s as %s, filter %s", m.serverName+clientDefinedFilterPort, m.callsign, filter)
 	conn, err := fap.Dial(m.serverName+clientDefinedFilterPort, m.callsign, m.passcode, "m17-bridge", "0.1", filter)
 	if err != nil {
 		return err
@@ -280,7 +280,6 @@ func (m *APRSModule) removeStaleUsers() {
 }
 
 func (m *APRSModule) HandlePacket(p m17.Packet) error {
-	log.Printf("[DEBUG] Received packet: %s", p.String())
 	u := m.getOrAddUser(p.LSF.Src.Callsign())
 	if u == nil {
 		return fmt.Errorf("invalid APRS source callsign %q", p.LSF.Src.Callsign())
@@ -324,7 +323,6 @@ func (m *APRSModule) HandleStreamDatagram(sd m17.StreamDatagram) error {
 			u.lastPositionReport = time.Now()
 		}
 	} else {
-		log.Printf("[DEBUG] Ignoring StreamDatagram: %v", sd)
 	}
 	return nil
 }
