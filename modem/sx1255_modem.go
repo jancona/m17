@@ -134,6 +134,7 @@ type SX1255 struct {
 	// guards the fields below it.
 	txStreamMutex sync.Mutex
 	txStreamID    uint16      // stream being transmitted
+	txSource      string      // who it is from; see streamSource
 	txLICH        lichCounter // its LICH_CNT
 	txLastFN      uint16      // frame number of its last frame written
 	txLastFrame   time.Time   // when that frame was written
@@ -541,7 +542,7 @@ func (m *SX1255) TransmitPacket(p m17.Packet) error {
 	if err != nil {
 		return err
 	}
-	err = m.sx1255WriteBursts(bursts, true)
+	err = m.sx1255WriteBursts(bursts, true, func() string { return "part of a packet " + packetSource(p.LSF) })
 	if err != nil {
 		return fmt.Errorf("failed to send packet: %w", err)
 	}
@@ -580,13 +581,16 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	// [EOT,] [preamble, LSF,] stream frame[, EOT]
 	if firstFrame || handover {
 		m.txLICH = 0
+		m.txSource = streamSource(sd.LSF)
 	}
 	bursts, err := streamFrameBursts(sd, firstFrame, handover, m.txLICH.next())
 	if err != nil {
 		m.stopTX()
 		return err
 	}
-	err = m.sx1255WriteBursts(bursts, firstFrame)
+	err = m.sx1255WriteBursts(bursts, firstFrame, func() string {
+		return fmt.Sprintf("frame %04x of stream %04x %s", sd.FrameNumber&0x7fff, sd.StreamID, m.txSource)
+	})
 	if err != nil {
 		m.stopTX()
 		return fmt.Errorf("failed to send stream: %w", err)
@@ -623,14 +627,16 @@ func (m *SX1255) endStalledStream() {
 	if !streaming {
 		return
 	}
-	log.Printf("[INFO] SX1255 stream %04x stopped after frame %04x without a last frame; ending it with an EOT",
-		m.txStreamID, m.txLastFN&0x7fff)
+	log.Printf("[INFO] SX1255 stream %04x %s stopped after frame %04x without a last frame; ending it with an EOT",
+		m.txStreamID, m.txSource, m.txLastFN&0x7fff)
 	// The playback buffer ran dry before the stall was noticed, so the device
 	// has underrun. Restart it before writing, rather than have the write fail
 	// and recover with a warning.
 	if err := recoverALSA(m.playDev); err != nil {
 		log.Printf("[WARN] SX1255 ALSA playback recovery before EOT failed: %v", err)
-	} else if err := m.sx1255WriteBursts([][]m17.Symbol{m17.AppendEOT(nil)}, false); err != nil {
+	} else if err := m.sx1255WriteBursts([][]m17.Symbol{m17.AppendEOT(nil)}, false, func() string {
+		return fmt.Sprintf("the EOT of stream %04x %s", m.txStreamID, m.txSource)
+	}); err != nil {
 		log.Printf("[WARN] SX1255 EOT after stalled stream: %v", err)
 	}
 	m.stopTX()

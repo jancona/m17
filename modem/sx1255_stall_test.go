@@ -45,8 +45,9 @@ func (f *fakeSX1255Regs) close() error { return nil }
 // fakePlayback records what is done to the playback device. A write is
 // recorded as its length in samples.
 type fakePlayback struct {
-	mu  sync.Mutex
-	ops []string
+	mu   sync.Mutex
+	ops  []string
+	errs []error // what the next writes return, in turn
 }
 
 func (p *fakePlayback) add(op string) {
@@ -57,7 +58,21 @@ func (p *fakePlayback) add(op string) {
 
 func (p *fakePlayback) Write(_ []byte, frames int) error {
 	p.add(fmt.Sprintf("write %d", frames))
-	return nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.errs) == 0 {
+		return nil
+	}
+	err := p.errs[0]
+	p.errs = p.errs[1:]
+	return err
+}
+
+// failWrites makes the next writes return errs, in turn.
+func (p *fakePlayback) failWrites(errs ...error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.errs = errs
 }
 func (p *fakePlayback) Drain() error   { p.add("drain"); return nil }
 func (p *fakePlayback) Drop() error    { p.add("drop"); return nil }
@@ -166,7 +181,7 @@ func TestSX1255StalledStreamEndsWithEOT(t *testing.T) {
 	if len(ops) != 4 || !slices.Equal(ops[:2], []string{"drop", "prepare"}) || !eotWrite(ops, 2) || ops[3] != "drain" {
 		t.Errorf("after the stall: %q, want the device restarted, an EOT written and drained", ops)
 	}
-	if !strings.Contains(logged.String(), "stream 1234 stopped after frame 0002") {
+	if !strings.Contains(logged.String(), "stream 1234 from N0CALL (local) stopped after frame 0002") {
 		t.Errorf("no log of the stall in:\n%s", logged)
 	}
 
