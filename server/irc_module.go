@@ -88,8 +88,7 @@ func (m *IRCModule) sendPacket(p m17.Packet) {
 	}
 	u := m.getIRCUser(p.LSF.Src.Callsign())
 	if u != nil {
-		msg := strings.ReplaceAll(string(p.Payload), "\x00", "")
-		err := u.conn.Privmsg(dst, msg)
+		err := u.conn.Privmsg(dst, p.SMSText())
 		if err != nil {
 			log.Printf("[ERROR] Unable to send message: %v", err)
 		}

@@ -285,10 +285,9 @@ func (m *APRSModule) HandlePacket(p m17.Packet) error {
 		return fmt.Errorf("invalid APRS source callsign %q", p.LSF.Src.Callsign())
 	}
 	dst := aprsCallsign(p.LSF.Dst.Callsign())
-	msgText := strings.ReplaceAll(string(p.Payload), "\x00", "")
 	body, err := fap.EncodeMessage(&fap.Message{
 		Destination: dst,
-		Text:        msgText,
+		Text:        p.SMSText(),
 	})
 	if err != nil {
 		log.Printf("[INFO] Unable to encode APRS message: %v", err)
