@@ -300,6 +300,9 @@ func TestSMSText(t *testing.T) {
 		{[]byte("Hello"), "Hello"},
 		{[]byte("\x00"), ""},
 		{[]byte{}, ""},
+		// Received with a byte-swapped CRC between the NUL and the real CRC
+		{[]byte("We have working text messaging!\x00\x25\x6d"), "We have working text messaging!"},
+		{[]byte("Yes it works\x00\xe0\x9a"), "Yes it works"},
 	}
 	for _, tt := range tests {
 		if got := (Packet{Payload: tt.payload}).SMSText(); got != tt.want {

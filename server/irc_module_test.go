@@ -1,6 +1,10 @@
 package server
 
 import (
+	"bufio"
+	"fmt"
+	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,5 +72,52 @@ func TestIRCHandlePacketDoesNotBlock(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("HandlePacket blocked on a full queue")
+	}
+}
+
+// Bytes after the text's NUL terminator must not be sent to IRC.
+func TestIRCSendPacketEndsTextAtNUL(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	sent := make(chan string, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for sc := bufio.NewScanner(c); sc.Scan(); {
+			switch l := sc.Text(); {
+			case strings.HasPrefix(l, "USER "):
+				fmt.Fprint(c, ":irc.test 001 N1ADJ :Welcome\r\n:irc.test 376 N1ADJ :End of MOTD\r\n")
+			case strings.HasPrefix(l, "PRIVMSG "):
+				sent <- l
+			}
+		}
+	}()
+
+	m := &IRCModule{
+		users:      map[string]*ircUser{},
+		serverName: "127.0.0.1",
+		port:       uint(ln.Addr().(*net.TCPAddr).Port),
+	}
+	p, err := m17.NewPacket("W1AW", "N1ADJ", m17.PacketTypeSMS, []byte("hi there\x00%m"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.sendPacket(*p)
+	if u := m.users["N1ADJ"]; u != nil {
+		defer u.conn.Quit()
+	}
+	select {
+	case l := <-sent:
+		if want := "PRIVMSG W1AW :hi there"; l != want {
+			t.Errorf("sent %q, want %q", l, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no message sent")
 	}
 }

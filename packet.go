@@ -123,9 +123,11 @@ func NewPacketFromBytes(buf []byte) (Packet, error) {
 	return p, nil
 }
 
-// SMSText returns the text of an SMS packet without its NUL terminator.
+// SMSText returns the text of an SMS packet, which ends at the first NUL. Some
+// senders put more bytes after it, such as a second CRC; those aren't text.
 func (p Packet) SMSText() string {
-	return strings.TrimRight(string(p.Payload), "\x00")
+	text, _, _ := strings.Cut(string(p.Payload), "\x00")
+	return text
 }
 
 // NewPacket returns a packet of type t, with its LSF and CRC set. t must be
