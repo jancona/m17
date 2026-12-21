@@ -1,11 +1,21 @@
 package modem
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
+	"log"
 	"math"
+	"math/rand"
+	"os"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"gopkg.in/ini.v1"
 )
 
 func TestAGCSteps(t *testing.T) {
@@ -260,25 +270,232 @@ func TestSX1255AGCHoldsDuringTX(t *testing.T) {
 	}
 }
 
+// runAGC starts g.run with a set that records the gains; done is closed
+// when run returns.
+func runAGC(t *testing.T, g *sx1255AGC, release time.Duration, set func(agcGain) error) (gains chan agcGain, done chan struct{}) {
+	t.Helper()
+	gains, done = make(chan agcGain, 20), make(chan struct{})
+	go func() {
+		defer close(done)
+		g.run(48, 0, release, func(x agcGain) error {
+			gains <- x
+			if set != nil {
+				return set(x)
+			}
+			return nil
+		})
+	}()
+	t.Cleanup(func() {
+		g.stop()
+		<-done
+	})
+	return gains, done
+}
+
+func expectGain(t *testing.T, gains chan agcGain, want agcGain) {
+	t.Helper()
+	select {
+	case got := <-gains:
+		if got != want {
+			t.Fatalf("set %v, want %v", got, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("no gain set, want %v", want)
+	}
+}
+
+// waitSettle waits until the AGC uses levels again after a change.
+func waitSettle() { time.Sleep(agcSettleSX1255 + 20*time.Millisecond) }
+
 func TestSX1255AGCRun(t *testing.T) {
 	g := newSX1255AGC()
-	set := make(chan agcGain, 10)
-	go g.run(48, 0, agcReleaseSX1255, func(x agcGain) error { set <- x; return nil })
-	expect := func(want agcGain) {
-		t.Helper()
-		select {
-		case got := <-set:
-			if got != want {
-				t.Fatalf("set %v, want %v", got, want)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("no gain set, want %v", want)
+	gains, _ := runAGC(t, g, time.Second, nil)
+	expectGain(t, gains, agcGain{48, 24}) // starts with the most gain
+	var seen uint32
+	if !g.raisedSince(&seen) || g.raisedSince(&seen) {
+		t.Fatal("the start, possibly more gain than configured, must re-arm the AFC once")
+	}
+
+	waitSettle()
+	g.levels <- agcLevel{peakDB: 0, end: time.Now()}
+	expectGain(t, gains, agcGain{36, 24})
+	if g.raisedSince(&seen) {
+		t.Fatal("a cut re-armed the AFC: the carrier really is there")
+	}
+
+	// A second of quiet gives gain back, which must re-arm the AFC
+	waitSettle()
+	for end := time.Now().Add(1200 * time.Millisecond); time.Now().Before(end); time.Sleep(60 * time.Millisecond) {
+		g.levels <- agcLevel{peakDB: -50, end: time.Now()}
+	}
+	expectGain(t, gains, agcGain{48, 24})
+	if !g.raisedSince(&seen) {
+		t.Fatal("giving gain back did not re-arm the AFC")
+	}
+
+	var off *sx1255AGC
+	if off.raisedSince(&seen) {
+		t.Fatal("no AGC, yet raised")
+	}
+}
+
+func TestSX1255AGCStop(t *testing.T) {
+	g := newSX1255AGC()
+	gains, done := runAGC(t, g, time.Second, nil)
+	expectGain(t, gains, agcGain{48, 24})
+	g.stop()
+	g.stop() // twice is harmless
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("run did not return after stop")
+	}
+	g.measure(rawIQ(captureReadFramesSX1255, 0, 0), time.Now()) // nor does a late capture block
+}
+
+func TestSX1255AGCLogging(t *testing.T) {
+	var buf safeBuffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	g := newSX1255AGC()
+	fail := atomic.Bool{}
+	fail.Store(true)
+	gains, done := runAGC(t, g, time.Second, func(agcGain) error {
+		if fail.Load() {
+			return errors.New("SPI write reg 0x0C: input/output error")
+		}
+		return nil
+	})
+	expectGain(t, gains, agcGain{48, 24}) // fails
+	// Held for agcRetrySX1255 after a failure: these levels write nothing
+	for k := 0; k < 5; k++ {
+		g.levels <- agcLevel{peakDB: 0, end: time.Now()}
+		time.Sleep(60 * time.Millisecond)
+	}
+	select {
+	case x := <-gains:
+		t.Fatalf("gain %v written during the retry hold", x)
+	default:
+	}
+	fail.Store(false)
+	time.Sleep(agcRetrySX1255)
+	// Three cuts in a row, then quiet: one INFO line for all three
+	for _, want := range []agcGain{{36, 24}, {12, 24}, {0, 12}} {
+		g.levels <- agcLevel{peakDB: 0, end: time.Now()}
+		expectGain(t, gains, want)
+		waitSettle()
+	}
+	for end := time.Now().Add(agcCutLogSX1255 + 100*time.Millisecond); time.Now().Before(end); time.Sleep(60 * time.Millisecond) {
+		// -35 dBFS at PGA 12 reads as -23: no change
+		g.levels <- agcLevel{peakDB: -35, end: time.Now()}
+	}
+	g.stop()
+	<-done
+
+	out := buf.String()
+	count := func(s string) int { return strings.Count(out, s) }
+	if n := count("[ERROR]"); n != 1 {
+		t.Errorf("%d ERROR lines, want 1:\n%s", n, out)
+	}
+	if n := count("[WARN] SX1255 AGC: setting the receive gain works again, after 1 failure"); n != 1 {
+		t.Errorf("%d recovery lines, want 1:\n%s", n, out)
+	}
+	if n := count("[INFO] SX1255 AGC: strong signal"); n != 1 {
+		t.Errorf("%d INFO lines for the cuts, want 1:\n%s", n, out)
+	}
+	if !strings.Contains(out, "to LNA 0 / PGA 12 dB in 3 steps") {
+		t.Errorf("the summary doesn't sum up the three cuts:\n%s", out)
+	}
+	if n := count("[DEBUG] SX1255 AGC: peak"); n != 3 {
+		t.Errorf("%d DEBUG lines, want one per change:\n%s", n, out)
+	}
+}
+
+// safeBuffer is a bytes.Buffer for a logger used by several goroutines.
+type safeBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *safeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *safeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestFMDemodAFCRearm: the AGC giving gain back steps the noise up by more
+// than carrierRiseSX1255. Without a re-arm the AFC takes that for a carrier
+// arriving that never goes, and a real carrier then doesn't restart the
+// offset estimate: it read 488 Hz after 100 ms for a carrier 1 kHz off.
+func TestFMDemodAFCRearm(t *testing.T) {
+	const rate = 25000
+	for _, stepDB := range []float64{12, 24, 36} {
+		r := rand.New(rand.NewSource(1))
+		f := NewFMDemodAFC(4000, 25, 2500)
+		noise := func(amp float64) complex128 { return complex(r.NormFloat64()*amp, r.NormFloat64()*amp) }
+		g := 1e-3
+		for range rate { // 1 s of noise
+			f.process(noise(g))
+		}
+		// The AGC raises the gain and the receive goroutine re-arms the
+		// AFC; samples at the new gain come up to 60 ms later
+		f.Rearm()
+		for range rate * 60 / 1000 {
+			f.process(noise(g))
+		}
+		g *= math.Pow(10, stepDB/20)
+		for range rate { // 1 s of noise at the new gain
+			f.process(noise(g))
+		}
+		if f.carrier {
+			t.Errorf("step %.0f dB: the noise at the new gain counts as a carrier", stepDB)
+			continue
+		}
+		// A carrier 30 dB above the noise, 1 kHz off frequency
+		ph, w, restarted := 0.0, 2*math.Pi*1000/rate, false
+		for range rate / 10 {
+			ph += w
+			n0 := f.n
+			f.process(complex(math.Cos(ph), math.Sin(ph))*complex(g*31.6, 0) + noise(g))
+			restarted = restarted || f.n < n0
+		}
+		if hz := f.offset * rate / (2 * math.Pi); !restarted || math.Abs(hz-1000) > 30 {
+			t.Errorf("step %.0f dB: restarted=%v, offset after 100 ms %.0f Hz, want 1000", stepDB, restarted, hz)
 		}
 	}
-	expect(agcGain{48, 24}) // starts with the most gain
-	time.Sleep(agcSettleSX1255 + 10*time.Millisecond)
-	g.levels <- agcLevel{peakDB: 0, end: time.Now()}
-	expect(agcGain{36, 24})
+}
+
+func TestSX1255RXGainConfig(t *testing.T) {
+	for _, tc := range []struct {
+		cfg      string
+		lna, pga uint8
+		agc      bool
+	}{
+		{"", 24, 0, false},
+		{"LNAGain = 36\nPGAGain = 4", 36, 4, false},
+		// With the AGC, unset gains default to the most sensitive setting
+		{"AGC = true", 48, 24, true},
+		{"AGC = true\nLNAGain =\nPGAGain = ", 48, 24, true},
+		{"AGC = true\nLNAGain = 24", 24, 24, true},
+		{"AGC = true\nLNAGain = 0\nPGAGain = 0", 0, 0, true},
+		{"AGC = false\nPGAGain = 10", 24, 10, false},
+	} {
+		f, err := ini.Load([]byte("[Modem]\n" + tc.cfg))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lna, pga, agc := sx1255RXGainConfig(f.Section("Modem"))
+		if lna != tc.lna || pga != tc.pga || agc != tc.agc {
+			t.Errorf("%q: LNA %d, PGA %d, AGC %v; want %d, %d, %v", tc.cfg, lna, pga, agc, tc.lna, tc.pga, tc.agc)
+		}
+	}
 }
 
 func TestAGCDefaultRelease(t *testing.T) {

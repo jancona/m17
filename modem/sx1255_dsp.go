@@ -119,6 +119,17 @@ func NewFMDemodAFC(avgCnt int, fastN, slowN float64) *FMDemodAFC {
 	return &FMDemodAFC{prev: complex(1, 0), avgCnt: avgCnt, fastN: fastN, slowN: slowN}
 }
 
+// Rearm returns the carrier detector to its start-up state: no carrier, and
+// the trigger disarmed until the power averages have settled again. Call it
+// when the receive gain goes up. The noise then steps up by more than
+// carrierRiseSX1255 and looks like a carrier arriving, which never falls
+// back near the noise level from before, so without this a real carrier's
+// arrival would not restart the offset estimate.
+func (f *FMDemodAFC) Rearm() {
+	f.carrier = false
+	f.warm = 0
+}
+
 func (f *FMDemodAFC) Process(samples []complex128) []float64 {
 	f.out = f.out[:0]
 	for _, sample := range samples {

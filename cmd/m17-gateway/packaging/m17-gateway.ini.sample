@@ -120,8 +120,9 @@ Protocol=uart
 ; Receive AGC: when true, the gateway sets LNA and PGA gain itself from the
 ; received signal level, backing off when a strong signal comes near
 ; overloading the receiver. LNAGain and PGAGain are then the most gain it uses
-; (the PGA taken as at least 24 dB): set them to 48 and 24. Gain changes are
-; logged at INFO.
+; (the PGA taken as at least 24 dB); left unset they default to the most
+; sensitive, 48 and 24. Gain changes are logged at DEBUG, with a summary at
+; INFO.
 ;AGC = false
 ; Seconds the received level must stay low before the AGC gives gain back. Long
 ; enough that the gain stays down between the overs of a nearby station.

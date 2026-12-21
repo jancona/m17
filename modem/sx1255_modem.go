@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -191,9 +192,7 @@ func NewSX1255(
 	resetPin := modemCfg.Key("ResetPin").MustInt(25)
 	alsaCapture := modemCfg.Key("ALSACaptureDevice").MustString("")
 	alsaPlayback := modemCfg.Key("ALSAPlaybackDevice").MustString("")
-	lnaGain := modemCfg.Key("LNAGain").MustUint(24)
-	pgaGain := modemCfg.Key("PGAGain").MustUint(0)
-	agcOn := modemCfg.Key("AGC").MustBool(false)
+	lnaGain, pgaGain, agcOn := sx1255RXGainConfig(modemCfg)
 	agcRelease := time.Duration(modemCfg.Key("AGCRelease").MustFloat64(agcReleaseSX1255.Seconds()) * float64(time.Second))
 	if agcRelease < time.Second {
 		agcRelease = time.Second
@@ -217,8 +216,8 @@ func NewSX1255(
 		captureCard:  -1,
 		rawIQPath:    rawIQPath,
 		rawIQSeconds: rawIQSeconds,
-		lnaGain:      uint8(lnaGain),
-		pgaGain:      uint8(pgaGain),
+		lnaGain:      lnaGain,
+		pgaGain:      pgaGain,
 		dacGain:      int8(dacGain),
 		mixerGain:    float32(mixerGain),
 	}
@@ -300,6 +299,27 @@ func NewSX1255(
 
 	log.Printf("[INFO] SX1255 modem initialized: RX=%d Hz, TX=%d Hz, ALSA Capture=%s, ALSA Playback=%s", rxFrequency, txFrequency, alsaCapture, alsaPlayback)
 	return m, nil
+}
+
+// sx1255RXGainConfig reads the receive gains and whether the AGC is on. With
+// the AGC the gains are the most it uses, and their defaults are the most
+// sensitive setting, LNA 48 and PGA 24 dB, instead of the compromise used
+// without it.
+func sx1255RXGainConfig(modemCfg *ini.Section) (lna, pga uint8, agc bool) {
+	agc = modemCfg.Key("AGC").MustBool(false)
+	lnaDefault, pgaDefault := uint(24), uint(0)
+	if agc {
+		lnaDefault, pgaDefault = 48, 24
+	}
+	set := func(k string) bool { return strings.TrimSpace(modemCfg.Key(k).String()) != "" }
+	lna, pga = uint8(lnaDefault), uint8(pgaDefault)
+	if set("LNAGain") {
+		lna = uint8(modemCfg.Key("LNAGain").MustUint(lnaDefault))
+	}
+	if set("PGAGain") {
+		pga = uint8(modemCfg.Key("PGAGain").MustUint(pgaDefault))
+	}
+	return lna, pga, agc
 }
 
 // initTX sets up the TX DSP pipeline and the transmit timers.
@@ -388,7 +408,15 @@ func (m *SX1255) sx1255WaitPLLLock(tx bool, timeout time.Duration) bool {
 func (m *SX1255) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 	m.frameSink = sink
 	rx, search := newSX1255RX(), newSymbolSearch(sink, basebandSPS)
-	go m.rxSamples.run(func(raw []byte) { search.Process(rx.ProcessRaw(raw)) })
+	var seen uint32
+	go m.rxSamples.run(func(raw []byte) {
+		// The AGC raised the gain: the noise steps up, which the AFC must
+		// not take for a carrier arriving (see FMDemodAFC.Rearm)
+		if m.agc.raisedSince(&seen) {
+			rx.demod.Rearm()
+		}
+		search.Process(rx.ProcessRaw(raw))
+	})
 }
 
 // Start enables the RX path.
@@ -410,6 +438,9 @@ func (m *SX1255) Reset() error {
 
 // Close shuts down the SX1255 modem, releasing all resources.
 func (m *SX1255) Close() error {
+	if m.agc != nil {
+		m.agc.stop()
+	}
 	m.stopTX()
 	m.sx1255EnableRX(false)
 	m.sx1255EnableTX(false)

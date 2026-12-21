@@ -1,8 +1,10 @@
 package modem
 
 import (
+	"fmt"
 	"log"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -294,11 +296,50 @@ type sx1255AGC struct {
 	// holdUntil (Unix nanoseconds) holds the AGC while we transmit and just
 	// after; see holdTX and releaseTX.
 	holdUntil atomic.Int64
+
+	// raised counts the times the gain went up. The receive goroutine
+	// re-arms the AFC's carrier detector when it changes: see
+	// FMDemodAFC.Rearm.
+	raised atomic.Uint32
+
+	done     chan struct{}
+	stopOnce sync.Once
 }
 
+const (
+	// agcCutLogSX1255: cuts closer together than this are one run of
+	// cuts, summed up in one INFO line once it is over.
+	agcCutLogSX1255 = time.Second
+
+	// agcRetrySX1255 is how long the AGC waits after a failed gain write.
+	agcRetrySX1255 = time.Second
+
+	// agcFailLogSX1255: after the first, every this many failed gain
+	// writes in a row are logged.
+	agcFailLogSX1255 = 100
+)
+
 func newSX1255AGC() *sx1255AGC {
-	return &sx1255AGC{levels: make(chan agcLevel, 4)}
+	return &sx1255AGC{levels: make(chan agcLevel, 4), done: make(chan struct{})}
 }
+
+// raisedSince reports whether the gain went up since *seen, which it
+// updates. Called by the receive goroutine; false on a nil AGC (off).
+func (g *sx1255AGC) raisedSince(seen *uint32) bool {
+	if g == nil {
+		return false
+	}
+	n := g.raised.Load()
+	if n == *seen {
+		return false
+	}
+	*seen = n
+	return true
+}
+
+// stop ends run. levels is not closed: the capture goroutine may still be
+// sending.
+func (g *sx1255AGC) stop() { g.stopOnce.Do(func() { close(g.done) }) }
 
 // measure takes one capture read. Called by the capture goroutine.
 func (g *sx1255AGC) measure(raw []byte, now time.Time) {
@@ -327,20 +368,72 @@ func (g *sx1255AGC) releaseTX() {
 }
 
 // run decides and applies the gains, starting with the most there is in the
-// configuration (maxLNA, maxPGA).
-// It runs for as long as the gateway does (levels is never closed: the
-// capture goroutine may still be sending). set writes a gain to the chip.
+// configuration (maxLNA, maxPGA), until stop. set writes a gain to the chip.
+//
+// Logging follows docs/logging.md: each change at DEBUG; at INFO one line
+// for each run of cuts (a strong signal arriving) and one for each time gain
+// is given back, so a few lines per transmission at most.
 func (g *sx1255AGC) run(maxLNA, maxPGA uint8, release time.Duration, set func(agcGain) error) {
 	a := newAGCLoop(maxLNA, maxPGA, release)
-	if err := set(a.gain()); err != nil {
-		log.Printf("[ERROR] SX1255 AGC: %v", err)
-	}
-	a.changed(0, time.Now())
 	log.Printf("[INFO] SX1255 AGC on: at most LNA %d dB, PGA %d dB; gain given back after %v below %.0f dBFS",
 		a.gain().lna, a.gain().pga, release, agcLowDBFS)
 
-	for l := range g.levels {
+	// A run of cuts not logged yet
+	var cut struct {
+		n        int
+		from, to agcGain
+		peak     float64
+		last     time.Time
+	}
+	logCuts := func() {
+		if cut.n == 0 {
+			return
+		}
+		log.Printf("[INFO] SX1255 AGC: strong signal (peak %.1f dBFS), gain down from LNA %d / PGA %d dB to LNA %d / PGA %d dB in %s",
+			cut.peak, cut.from.lna, cut.from.pga, cut.to.lna, cut.to.pga, plural(cut.n, "step"))
+		cut.n = 0
+	}
+
+	fails := 0
+	// apply writes the gain at pos, reporting whether it took
+	apply := func(pos int) bool {
+		err := set(a.steps[pos])
 		now := time.Now()
+		if err != nil {
+			fails++
+			if fails == 1 || fails%agcFailLogSX1255 == 0 {
+				log.Printf("[ERROR] SX1255 AGC: setting the receive gain failed (%s in a row): %v", plural(fails, "time"), err)
+			}
+			// What the chip has now is unknown; measure again before
+			// deciding anything else.
+			a.hold(now.Add(agcRetrySX1255))
+			return false
+		}
+		if fails > 0 {
+			log.Printf("[WARN] SX1255 AGC: setting the receive gain works again, after %s", plural(fails, "failure"))
+			fails = 0
+		}
+		a.changed(pos, now)
+		return true
+	}
+
+	// The chip has the configured gains; this may be more
+	if apply(0) {
+		g.raised.Add(1)
+	}
+
+	for {
+		var l agcLevel
+		select {
+		case <-g.done:
+			logCuts()
+			return
+		case l = <-g.levels:
+		}
+		now := time.Now()
+		if cut.n > 0 && now.Sub(cut.last) >= agcCutLogSX1255 {
+			logCuts()
+		}
 		if hold := g.holdUntil.Load(); now.UnixNano() < hold || l.end.UnixNano() < hold-int64(agcTXHoldSX1255) {
 			// Transmitting, or this window was measured before a
 			// transmission ended: forget what was measured.
@@ -352,15 +445,31 @@ func (g *sx1255AGC) run(maxLNA, maxPGA uint8, release time.Duration, set func(ag
 			continue
 		}
 		from, to := a.gain(), a.steps[pos]
-		if err := set(to); err != nil {
-			log.Printf("[ERROR] SX1255 AGC: %v", err)
-			// What the chip has now is unknown; measure again before
-			// deciding anything else.
-			a.hold(time.Now().Add(agcSettleSX1255))
+		if !apply(pos) {
 			continue
 		}
-		a.changed(pos, time.Now())
-		log.Printf("[INFO] SX1255 AGC: peak %.1f dBFS, gain LNA %d / PGA %d dB -> LNA %d / PGA %d dB",
+		log.Printf("[DEBUG] SX1255 AGC: peak %.1f dBFS, gain LNA %d / PGA %d dB -> LNA %d / PGA %d dB",
 			l.peakDB, from.lna, from.pga, to.lna, to.pga)
+		if to.total() > from.total() {
+			g.raised.Add(1)
+			logCuts()
+			log.Printf("[INFO] SX1255 AGC: quiet for %v (peak %.1f dBFS), gain up from LNA %d / PGA %d dB to LNA %d / PGA %d dB",
+				release, l.peakDB, from.lna, from.pga, to.lna, to.pga)
+			continue
+		}
+		if cut.n == 0 {
+			cut.from, cut.peak = from, l.peakDB
+		}
+		cut.n++
+		cut.to, cut.last = to, now
+		cut.peak = max(cut.peak, l.peakDB)
 	}
+}
+
+// plural returns "1 step", "2 steps".
+func plural(n int, what string) string {
+	if n == 1 {
+		return "1 " + what
+	}
+	return fmt.Sprintf("%d %ss", n, what)
 }
