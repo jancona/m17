@@ -297,6 +297,15 @@ func (m *SX1255) sx1255SetLNAGain(db uint8) error {
 	return m.sx1255UpdateReg(regRXLNAPGASX1255, 0xE0, code<<5)
 }
 
+// sx1255SetRXGains sets the LNA and PGA gains with one register write, for
+// the AGC. Both must be supported values: no nearest-match or logging here,
+// the AGC logs its own changes.
+func (m *SX1255) sx1255SetRXGains(lnaDB, pgaDB uint8) error {
+	code, _ := sx1255LNACode(lnaDB)
+	step := min(pgaDB/2, 15)
+	return m.sx1255UpdateReg(regRXLNAPGASX1255, 0xFE, code<<5|step<<1)
+}
+
 func (m *SX1255) sx1255SetPGAGain(db uint8) error {
 	// PGA gain is in reg 0x0C bits [4:1], 2 dB per step, 0-30 dB
 	step := db / 2

@@ -301,7 +301,13 @@ func (m *SX1255) captureLoop(dev *alsa.Device) {
 		// samples, rather than zeroing them, leaves the DC removal and AFC
 		// estimates where they were before TX.
 		if m.rxMuted() {
+			if m.agc != nil {
+				m.agc.discard()
+			}
 			continue
+		}
+		if m.agc != nil {
+			m.agc.measure(readBuf, time.Now())
 		}
 
 		// This drops the samples if the receive chain has fallen too far

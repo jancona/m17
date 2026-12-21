@@ -167,6 +167,7 @@ type SX1255 struct {
 	rawIQSeconds int
 	lnaGain      uint8
 	pgaGain      uint8
+	agc          *sx1255AGC // receive AGC; nil if off
 	dacGain      int8
 	mixerGain    float32
 }
@@ -192,6 +193,11 @@ func NewSX1255(
 	alsaPlayback := modemCfg.Key("ALSAPlaybackDevice").MustString("")
 	lnaGain := modemCfg.Key("LNAGain").MustUint(24)
 	pgaGain := modemCfg.Key("PGAGain").MustUint(0)
+	agcOn := modemCfg.Key("AGC").MustBool(false)
+	agcRelease := time.Duration(modemCfg.Key("AGCRelease").MustFloat64(agcReleaseSX1255.Seconds()) * float64(time.Second))
+	if agcRelease < time.Second {
+		agcRelease = time.Second
+	}
 	dacGain := modemCfg.Key("DACGain").MustInt(-3)
 	mixerGain := modemCfg.Key("MixerGain").MustFloat64(-12)
 	// Diagnostics: dump raw IQ for off-line analysis. ALSA hw devices are
@@ -217,6 +223,10 @@ func NewSX1255(
 		mixerGain:    float32(mixerGain),
 	}
 	m.txCond = sync.NewCond(&m.txMutex)
+	if agcOn {
+		// Before the capture goroutine starts, which feeds it
+		m.agc = newSX1255AGC()
+	}
 
 	// Open SPI
 	var err error
@@ -281,6 +291,12 @@ func NewSX1255(
 	}
 
 	m.initTX()
+
+	if m.agc != nil {
+		// From here on the AGC owns the receive gains. LNAGain and PGAGain
+		// are the most it uses, the PGA taken as at least 24 dB.
+		go m.agc.run(m.lnaGain, m.pgaGain, agcRelease, func(g agcGain) error { return m.sx1255SetRXGains(g.lna, g.pga) })
+	}
 
 	log.Printf("[INFO] SX1255 modem initialized: RX=%d Hz, TX=%d Hz, ALSA Capture=%s, ALSA Playback=%s", rxFrequency, txFrequency, alsaCapture, alsaPlayback)
 	return m, nil
@@ -454,9 +470,15 @@ func (m *SX1255) startTX(txState int) (bool, error) {
 	if !m.duplex {
 		m.rxMutedUntil.Store(math.MaxInt64)
 	}
+	if m.agc != nil {
+		m.agc.holdTX()
+	}
 	err := m.sx1255EnableTX(true)
 	if err != nil {
 		m.unmuteRX()
+		if m.agc != nil {
+			m.agc.releaseTX()
+		}
 		return false, fmt.Errorf("SX1255 enable TX: %w", err)
 	}
 
@@ -508,6 +530,9 @@ func (m *SX1255) stopTX() {
 		log.Printf("[WARN] SX1255 disable TX: %v", err)
 	}
 	m.unmuteRX()
+	if m.agc != nil {
+		m.agc.releaseTX()
+	}
 	if m.txTimer != nil {
 		m.txTimer.Stop()
 	}
