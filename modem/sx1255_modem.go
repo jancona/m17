@@ -413,7 +413,7 @@ func (m *SX1255) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 		// The AGC raised the gain: the noise steps up, which the AFC must
 		// not take for a carrier arriving (see FMDemodAFC.Rearm)
 		if m.agc.raisedSince(&seen) {
-			rx.demod.Rearm()
+			rx.demod.Rearm(afcRearmSX1255.Seconds() * sx1255DemodRate)
 		}
 		search.Process(rx.ProcessRaw(raw))
 	})

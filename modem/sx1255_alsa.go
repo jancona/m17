@@ -63,6 +63,14 @@ const (
 	// after decimating 125 kSa/s by 5.
 	sx1255DemodRate = sampleRateSX1255 / 5
 
+	// afcRearmSX1255 is how long the AFC's carrier trigger stays disarmed
+	// after the AGC raises the gain (see FMDemodAFC.Rearm). The samples at
+	// the new gain usually come through 30-50 ms after the receive goroutine
+	// re-arms, but rxSamples holds up to 500 ms if the receive chain falls
+	// behind. Gain only goes up after AGCRelease of quiet, so the cost is a
+	// carrier keying up within this time of a release.
+	afcRearmSX1255 = 400 * time.Millisecond
+
 	// basebandDCAvgCntSX1255 is the averaging window of the software AFC, in
 	// samples at the post-decimation rate (25 kSa/s). 4000 samples = 160 ms,
 	// about four M17 frames. See newSX1255RXTuned for why this exists.

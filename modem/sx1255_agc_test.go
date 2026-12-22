@@ -435,8 +435,12 @@ func (b *safeBuffer) String() string {
 // arriving that never goes, and a real carrier then doesn't restart the
 // offset estimate: it read 488 Hz after 100 ms for a carrier 1 kHz off.
 func TestFMDemodAFCRearm(t *testing.T) {
-	const rate = 25000
-	for _, stepDB := range []float64{12, 24, 36} {
+	const rate = sx1255DemodRate
+	hold := afcRearmSX1255.Seconds() * rate
+	// The samples at the new gain come 60 ms after the re-arm as usual, or
+	// 300 ms later when the receive chain has fallen behind
+	for _, tc := range []struct{ stepDB, delayMS float64 }{{12, 60}, {24, 60}, {36, 60}, {12, 300}, {24, 300}, {36, 300}} {
+		stepDB := tc.stepDB
 		r := rand.New(rand.NewSource(1))
 		f := NewFMDemodAFC(4000, 25, 2500)
 		noise := func(amp float64) complex128 { return complex(r.NormFloat64()*amp, r.NormFloat64()*amp) }
@@ -445,9 +449,9 @@ func TestFMDemodAFCRearm(t *testing.T) {
 			f.process(noise(g))
 		}
 		// The AGC raises the gain and the receive goroutine re-arms the
-		// AFC; samples at the new gain come up to 60 ms later
-		f.Rearm()
-		for range rate * 60 / 1000 {
+		// AFC; samples at the new gain come later
+		f.Rearm(hold)
+		for range int(rate * tc.delayMS / 1000) {
 			f.process(noise(g))
 		}
 		g *= math.Pow(10, stepDB/20)
@@ -455,7 +459,7 @@ func TestFMDemodAFCRearm(t *testing.T) {
 			f.process(noise(g))
 		}
 		if f.carrier {
-			t.Errorf("step %.0f dB: the noise at the new gain counts as a carrier", stepDB)
+			t.Errorf("step %.0f dB %.0f ms late: the noise at the new gain counts as a carrier", stepDB, tc.delayMS)
 			continue
 		}
 		// A carrier 30 dB above the noise, 1 kHz off frequency
@@ -467,7 +471,7 @@ func TestFMDemodAFCRearm(t *testing.T) {
 			restarted = restarted || f.n < n0
 		}
 		if hz := f.offset * rate / (2 * math.Pi); !restarted || math.Abs(hz-1000) > 30 {
-			t.Errorf("step %.0f dB: restarted=%v, offset after 100 ms %.0f Hz, want 1000", stepDB, restarted, hz)
+			t.Errorf("step %.0f dB %.0f ms late: restarted=%v, offset after 100 ms %.0f Hz, want 1000", stepDB, tc.delayMS, restarted, hz)
 		}
 	}
 }
