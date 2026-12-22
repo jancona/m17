@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -167,6 +168,7 @@ type SX1255 struct {
 	rawIQSeconds int
 	lnaGain      uint8
 	pgaGain      uint8
+	agc          *sx1255AGC // receive AGC; nil if off
 	dacGain      int8
 	mixerGain    float32
 }
@@ -190,8 +192,11 @@ func NewSX1255(
 	resetPin := modemCfg.Key("ResetPin").MustInt(25)
 	alsaCapture := modemCfg.Key("ALSACaptureDevice").MustString("")
 	alsaPlayback := modemCfg.Key("ALSAPlaybackDevice").MustString("")
-	lnaGain := modemCfg.Key("LNAGain").MustUint(24)
-	pgaGain := modemCfg.Key("PGAGain").MustUint(0)
+	lnaGain, pgaGain, agcOn := sx1255RXGainConfig(modemCfg)
+	agcRelease := time.Duration(modemCfg.Key("AGCRelease").MustFloat64(agcReleaseSX1255.Seconds()) * float64(time.Second))
+	if agcRelease < time.Second {
+		agcRelease = time.Second
+	}
 	dacGain := modemCfg.Key("DACGain").MustInt(-3)
 	mixerGain := modemCfg.Key("MixerGain").MustFloat64(-12)
 	// Diagnostics: dump raw IQ for off-line analysis. ALSA hw devices are
@@ -211,12 +216,16 @@ func NewSX1255(
 		captureCard:  -1,
 		rawIQPath:    rawIQPath,
 		rawIQSeconds: rawIQSeconds,
-		lnaGain:      uint8(lnaGain),
-		pgaGain:      uint8(pgaGain),
+		lnaGain:      lnaGain,
+		pgaGain:      pgaGain,
 		dacGain:      int8(dacGain),
 		mixerGain:    float32(mixerGain),
 	}
 	m.txCond = sync.NewCond(&m.txMutex)
+	if agcOn {
+		// Before the capture goroutine starts, which feeds it
+		m.agc = newSX1255AGC()
+	}
 
 	// Open SPI
 	var err error
@@ -282,8 +291,35 @@ func NewSX1255(
 
 	m.initTX()
 
+	if m.agc != nil {
+		// From here on the AGC owns the receive gains. LNAGain and PGAGain
+		// are the most it uses, the PGA taken as at least 24 dB.
+		go m.agc.run(m.lnaGain, m.pgaGain, agcRelease, func(g agcGain) error { return m.sx1255SetRXGains(g.lna, g.pga) })
+	}
+
 	log.Printf("[INFO] SX1255 modem initialized: RX=%d Hz, TX=%d Hz, ALSA Capture=%s, ALSA Playback=%s", rxFrequency, txFrequency, alsaCapture, alsaPlayback)
 	return m, nil
+}
+
+// sx1255RXGainConfig reads the receive gains and whether the AGC is on. With
+// the AGC the gains are the most it uses, and their defaults are the most
+// sensitive setting, LNA 48 and PGA 24 dB, instead of the compromise used
+// without it.
+func sx1255RXGainConfig(modemCfg *ini.Section) (lna, pga uint8, agc bool) {
+	agc = modemCfg.Key("AGC").MustBool(false)
+	lnaDefault, pgaDefault := uint(24), uint(0)
+	if agc {
+		lnaDefault, pgaDefault = 48, 24
+	}
+	set := func(k string) bool { return strings.TrimSpace(modemCfg.Key(k).String()) != "" }
+	lna, pga = uint8(lnaDefault), uint8(pgaDefault)
+	if set("LNAGain") {
+		lna = uint8(modemCfg.Key("LNAGain").MustUint(lnaDefault))
+	}
+	if set("PGAGain") {
+		pga = uint8(modemCfg.Key("PGAGain").MustUint(pgaDefault))
+	}
+	return lna, pga, agc
 }
 
 // initTX sets up the TX DSP pipeline and the transmit timers.
@@ -372,7 +408,15 @@ func (m *SX1255) sx1255WaitPLLLock(tx bool, timeout time.Duration) bool {
 func (m *SX1255) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 	m.frameSink = sink
 	rx, search := newSX1255RX(), newSymbolSearch(sink, basebandSPS)
-	go m.rxSamples.run(func(raw []byte) { search.Process(rx.ProcessRaw(raw)) })
+	var seen uint32
+	go m.rxSamples.run(func(raw []byte) {
+		// The AGC raised the gain: the noise steps up, which the AFC must
+		// not take for a carrier arriving (see FMDemodAFC.Rearm)
+		if m.agc.raisedSince(&seen) {
+			rx.demod.Rearm(afcRearmSX1255.Seconds() * sx1255DemodRate)
+		}
+		search.Process(rx.ProcessRaw(raw))
+	})
 }
 
 // Start enables the RX path.
@@ -394,6 +438,9 @@ func (m *SX1255) Reset() error {
 
 // Close shuts down the SX1255 modem, releasing all resources.
 func (m *SX1255) Close() error {
+	if m.agc != nil {
+		m.agc.stop()
+	}
 	m.stopTX()
 	m.sx1255EnableRX(false)
 	m.sx1255EnableTX(false)
@@ -454,9 +501,15 @@ func (m *SX1255) startTX(txState int) (bool, error) {
 	if !m.duplex {
 		m.rxMutedUntil.Store(math.MaxInt64)
 	}
+	if m.agc != nil {
+		m.agc.holdTX()
+	}
 	err := m.sx1255EnableTX(true)
 	if err != nil {
 		m.unmuteRX()
+		if m.agc != nil {
+			m.agc.releaseTX()
+		}
 		return false, fmt.Errorf("SX1255 enable TX: %w", err)
 	}
 
@@ -508,6 +561,9 @@ func (m *SX1255) stopTX() {
 		log.Printf("[WARN] SX1255 disable TX: %v", err)
 	}
 	m.unmuteRX()
+	if m.agc != nil {
+		m.agc.releaseTX()
+	}
 	if m.txTimer != nil {
 		m.txTimer.Stop()
 	}

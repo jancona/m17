@@ -119,6 +119,23 @@ func NewFMDemodAFC(avgCnt int, fastN, slowN float64) *FMDemodAFC {
 	return &FMDemodAFC{prev: complex(1, 0), avgCnt: avgCnt, fastN: fastN, slowN: slowN}
 }
 
+// Rearm returns the carrier detector to its start-up state: no carrier, and
+// the trigger disarmed for hold samples, at least until the power averages
+// have settled again (slowN). Call it when the receive gain goes up. The
+// noise then steps up by more than carrierRiseSX1255 and looks like a carrier
+// arriving, which never falls back near the noise level from before, so
+// without this a real carrier's arrival would not restart the offset
+// estimate.
+//
+// hold must cover the time until the samples taken at the new gain arrive,
+// and then slowN more for the averages to follow them: the caller usually
+// re-arms before those samples have come through the capture and receive
+// queues.
+func (f *FMDemodAFC) Rearm(hold float64) {
+	f.carrier = false
+	f.warm = min(0, f.slowN-hold)
+}
+
 func (f *FMDemodAFC) Process(samples []complex128) []float64 {
 	f.out = f.out[:0]
 	for _, sample := range samples {

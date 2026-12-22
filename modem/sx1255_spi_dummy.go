@@ -27,6 +27,7 @@ func (m *SX1255) sx1255SetTXFreq(_ uint32) error      { return nil }
 func (m *SX1255) sx1255SetRate() error                { return nil }
 func (m *SX1255) sx1255SetLNAGain(_ uint8) error      { return nil }
 func (m *SX1255) sx1255SetPGAGain(_ uint8) error      { return nil }
+func (m *SX1255) sx1255SetRXGains(_, _ uint8) error   { return nil }
 func (m *SX1255) sx1255SetDACGain(_ int8) error       { return nil }
 func (m *SX1255) sx1255SetMixerGain(_ float32) error  { return nil }
 func (m *SX1255) sx1255SetRXPLLBW(_ uint16) error     { return nil }

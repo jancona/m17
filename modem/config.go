@@ -33,7 +33,7 @@ var modemKeys = map[string][]modemKey{
 		{"TXLevel", kindUint}, {"TXHang", kindUint}, {"RFLevel", kindFloat}},
 	"sx1255": {{"SPIDevice", kindString}, {"GPIOChip", kindString}, {"ResetPin", kindInt},
 		{"ALSACaptureDevice", kindString}, {"ALSAPlaybackDevice", kindString},
-		{"LNAGain", kindUint}, {"PGAGain", kindUint}, {"DACGain", kindInt}, {"MixerGain", kindFloat},
+		{"LNAGain", kindUint}, {"PGAGain", kindUint}, {"AGC", kindBool}, {"AGCRelease", kindFloat}, {"DACGain", kindInt}, {"MixerGain", kindFloat},
 		{"RawIQCapture", kindString}, {"RawIQSeconds", kindInt}},
 	"dummy": nil,
 }

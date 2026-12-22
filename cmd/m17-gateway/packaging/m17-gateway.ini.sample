@@ -105,7 +105,8 @@ Protocol=uart
 ; RX LNA gain. The SX1255 supports only these six settings, in uneven steps:
 ; 0, 12, 24, 36, 42 or 48 dB. Anything else is snapped to the nearest and logged.
 ;
-; This is a compromise, not a "more is better" setting, because there is no AGC.
+; Without the AGC (see AGC below) this is a compromise, not a "more is better"
+; setting.
 ; Too little and weak signals are lost in the receiver's own noise; too much and
 ; strong ones overload the front end. Both show up as a rising bit error rate,
 ; which m17-gateway logs at the end of every received stream.
@@ -116,6 +117,16 @@ Protocol=uart
 ;LNAGain = 24
 ; RX PGA gain (0-30 dB in 2 dB steps).
 ;PGAGain = 0
+; Receive AGC: when true, the gateway sets LNA and PGA gain itself from the
+; received signal level, backing off when a strong signal comes near
+; overloading the receiver. LNAGain and PGAGain are then the most gain it uses
+; (the PGA taken as at least 24 dB); left unset they default to the most
+; sensitive, 48 and 24. Gain changes are logged at DEBUG, with a summary at
+; INFO.
+;AGC = false
+; Seconds the received level must stay low before the AGC gives gain back. Long
+; enough that the gain stays down between the overs of a nearby station.
+;AGCRelease = 10
 ; TX DAC gain (0, -3, -6, or -9 dB), where 0 is full scale.
 ; NOTE: releases before this one had this setting inverted, so a configured 0
 ; produced -9 dB and -9 produced 0 dB. If you tuned DACGain against an older
