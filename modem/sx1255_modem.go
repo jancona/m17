@@ -102,6 +102,10 @@ const expectedVersionSX1255 = 0x11
 type sx1255Regs interface {
 	writeReg(addr, val byte) error
 	readReg(addr byte) (byte, error)
+	// writeRegNow and readRegNow skip the pause after the access; see
+	// spiDevice.writeRegNow.
+	writeRegNow(addr, val byte) error
+	readRegNow(addr byte) (byte, error)
 	close() error
 }
 

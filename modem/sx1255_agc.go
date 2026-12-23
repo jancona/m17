@@ -17,12 +17,15 @@ import (
 // show up as a rising bit error rate.
 //
 // The AGC watches the largest |I| or |Q| of the raw samples, before any
-// filtering, over windows of about 60 ms, and steps the LNA and PGA gains
+// filtering, over windows of about 50 ms, and steps the LNA and PGA gains
 // over SPI:
 //
-//   - peak above -1 dBFS (clipping): 12 dB less, 24 dB if it still clips
+//   - peak above -3 dBFS (overload): 48 dB less, 24 dB more if the next
+//     window is still overloaded
 //   - peak above -6 dBFS: 6 dB less
 //   - peak above -12 dBFS: 2 dB less
+//
+// A window ends early, at the first capture read that peaks above -6 dBFS.
 //   - -30 to -12 dBFS: no change; the width of this band is the hysteresis
 //   - below -30 dBFS for the release time (AGCRelease, 10 s by default): as
 //     much more as brings the largest peak of that time to -20 dBFS, at least
@@ -43,14 +46,37 @@ import (
 // at a fixed level, which shows near full scale only with at least 24 dB of
 // PGA gain: with less, an overloaded receiver would read well below full scale
 // and look fine. So below 24 dB the levels are read as they would be with 24
-// dB, (24 - PGA) dB higher, and the AGC errs towards less gain. (On a LinHT
+// dB, (24 - PGA) dB higher, when giving gain back, and the AGC errs towards
+// less gain. Not when cutting it: there the LNA is at 0 dB already, and a
+// smaller PGA gain cannot relieve the stage before it, only the ADC. Read
+// that way, every PGA cut left the reading as it was, and the AGC walked
+// the PGA down to 0 dB in 2 dB steps in the middle of a packet. (On a LinHT
 // two attenuators come before this; the hotspot HAT has none, and a handheld
 // next to it still overloads it with the LNA at 0 dB and the PGA at 24.)
 //
+// A strong station arriving at full gain has to be cut before its LSF, which
+// starts 40 ms after the preamble does. A packet has only the one LSF, and
+// a clipped receiver decodes nothing: overloaded, the SX1255's samples sit
+// at full scale and the FM phase is lost. So the first cut is fast and big:
+// samples reach the gateway every 8 ms (the capture period), a strong read
+// ends its window at once, the gain write takes well under a millisecond,
+// and one cut of 48 dB, the LNA's whole range, is enough for all but the
+// strongest: with 36, a signal 40 dB over needed a second cut, which came
+// too late for the LSF about one time in four.
+// Overload starts below full scale: the stage before the PGA saturates with
+// peaks of about -1 dBFS, which do not always reach the ADC's -1 dBFS, so
+// anything above -3 dBFS counts. On the hardware the gain settled 3-16 ms
+// after key-up, within the preamble. Cutting more than needed costs little:
+// a signal strong enough to overload the receiver has SNR to spare.
+//
 // There is no freeze during a received stream. M17 is constant-envelope
 // 4FSK, so only the brief transient of a gain change can cost a few symbols,
-// which FEC covers, and after the first few hundred milliseconds of a strong
-// signal the gain rarely changes.
+// which FEC covers, and after the first cut the gain rarely changes. But a
+// big step can cost more, and a packet has no second chance: a 12 dB LNA
+// step, taken to trim a signal at -10 dBFS, lost a 33-frame SMS to a bad
+// CRC. So a trim, short of overload, waits rather than take a bigger step
+// than 6 dB for 2 dB asked for, or 12 dB for 6: at 12 dB of LNA gain, the
+// next step down is 12 dB.
 //
 // The AGC holds while we transmit and for agcTXHoldSX1255 after, so our own
 // signal, or what is left of it in the capture buffers, does not count.
@@ -60,13 +86,15 @@ import (
 
 const (
 	// agcWindowFramesSX1255 is the shortest measurement window, in frames.
-	// Windows are whole capture reads, so in practice 3 × 20 ms = 60 ms.
+	// Windows are whole capture reads, so in practice 7 × 8 ms = 56 ms. A
+	// read that peaks above agcHighDBFS ends its window early.
 	agcWindowFramesSX1255 = sampleRateSX1255 * 50 / 1000
 
-	// agcSettleSX1255 is how long after a gain change measurements are
-	// ignored: the window that was open, plus what was in the capture
-	// buffers when the gain changed.
-	agcSettleSX1255 = 150 * time.Millisecond
+	// agcSettleSX1255: windows that start less than this after a gain
+	// change are ignored, as their samples may have been taken before it:
+	// what was in the capture buffer when the gain changed, normally less
+	// than a period (8 ms).
+	agcSettleSX1255 = 15 * time.Millisecond
 
 	// agcTXHoldSX1255 is how long after a transmission measurements are
 	// ignored, so that buffered samples of it do not count.
@@ -79,7 +107,9 @@ const (
 	// agcLowDBFS before gain is given back.
 	agcReleaseSX1255 = 10 * time.Second
 
-	agcClipDBFS   = -1.0
+	agcClipDBFS   = -3.0 // overloaded; see above
+	agcClipCutDB  = 48   // the first cut for an overloaded window
+	agcClipMoreDB = 24   // and the next, if the first window after it is too
 	agcHighDBFS   = -6.0
 	agcUpperDBFS  = -12.0
 	agcLowDBFS    = -30.0
@@ -129,22 +159,32 @@ func agcPeak(db float64, g agcGain) float64 {
 }
 
 // agcLevel is the peak of one measurement window, in dB of full scale, and
-// when the window ended.
+// when the window started and ended.
 type agcLevel struct {
-	peakDB float64
-	end    time.Time
+	peakDB     float64
+	start, end time.Time
 }
+
+// agcHighPeak is the sample magnitude above agcHighDBFS: a read that peaks
+// above it ends its window, so that the gain changes at once.
+var agcHighPeak = int64(2147483648.0 * math.Pow(10, agcHighDBFS/20))
 
 // agcMeter finds the peak of the raw capture, window by window. It runs on
 // the capture goroutine and must stay cheap.
 type agcMeter struct {
 	peak   int64
 	frames int
+	start  time.Time
 }
 
-// add measures one capture read: stereo S32_LE, left=I, right=Q. It returns
-// the level once a window is complete.
+// add measures one capture read, received at now: stereo S32_LE, left=I,
+// right=Q. It returns the level once a window is complete, or at once if
+// the read peaks above agcHighDBFS.
 func (mt *agcMeter) add(raw []byte, now time.Time) (agcLevel, bool) {
+	if mt.frames == 0 {
+		// The read's first sample was taken about a read before now
+		mt.start = now.Add(-time.Duration(len(raw)/bytesPerIQSX1255) * time.Second / sampleRateSX1255)
+	}
 	for ; len(raw) >= bytesPerIQSX1255; raw = raw[bytesPerIQSX1255:] {
 		i := int64(int32(uint32(raw[0]) | uint32(raw[1])<<8 | uint32(raw[2])<<16 | uint32(raw[3])<<24))
 		q := int64(int32(uint32(raw[4]) | uint32(raw[5])<<8 | uint32(raw[6])<<16 | uint32(raw[7])<<24))
@@ -157,10 +197,10 @@ func (mt *agcMeter) add(raw []byte, now time.Time) (agcLevel, bool) {
 		mt.peak = max(mt.peak, i, q)
 		mt.frames++
 	}
-	if mt.frames < agcWindowFramesSX1255 {
+	if mt.frames < agcWindowFramesSX1255 && mt.peak <= agcHighPeak {
 		return agcLevel{}, false
 	}
-	l := agcLevel{peakDB: peakDBFS(mt.peak), end: now}
+	l := agcLevel{peakDB: peakDBFS(mt.peak), start: mt.start, end: now}
 	mt.reset()
 	return l, true
 }
@@ -184,7 +224,7 @@ type agcLoop struct {
 	release time.Duration // quiet time before gain is given back
 
 	lastClip    bool      // the previous decision was for clipping
-	ignoreUntil time.Time // levels of windows ending before this are ignored
+	ignoreUntil time.Time // levels of windows starting before this are ignored
 	lowSince    time.Time // start of the run of levels below agcLowDBFS; zero if none
 	lowPeak     float64   // the largest peak in that run
 }
@@ -195,7 +235,7 @@ func newAGCLoop(maxLNA, maxPGA uint8, release time.Duration) *agcLoop {
 
 func (a *agcLoop) gain() agcGain { return a.steps[a.pos] }
 
-// hold ignores levels of windows that end before t, and forgets what has
+// hold ignores levels of windows that start before t, and forgets what has
 // been measured so far.
 func (a *agcLoop) hold(t time.Time) {
 	if t.After(a.ignoreUntil) {
@@ -209,35 +249,40 @@ func (a *agcLoop) hold(t time.Time) {
 // gain to use, which is a.pos if it is to stay. The caller applies it and
 // then calls changed.
 func (a *agcLoop) level(l agcLevel, now time.Time) int {
-	if now.Sub(l.end) > agcStaleSX1255 || l.end.Before(a.ignoreUntil) {
+	if now.Sub(l.end) > agcStaleSX1255 || l.start.Before(a.ignoreUntil) {
 		return a.pos
 	}
-	peak := agcPeak(l.peakDB, a.gain())
-	var less float64
+	// Cuts go by the level at the ADC; see above
+	peak := l.peakDB
+	var less, most float64
 	switch {
 	case peak > agcClipDBFS:
-		less = 12
+		less, most = agcClipCutDB, math.Inf(1)
 		if a.lastClip {
-			less = 24
+			less = agcClipMoreDB
 		}
 	case peak > agcHighDBFS:
-		less = 6
+		less, most = 6, 12
 	case peak > agcUpperDBFS:
-		less = 2
+		less, most = 2, 6
 	}
 	a.lastClip = peak > agcClipDBFS
 	if less > 0 {
 		a.lowSince = time.Time{}
-		return a.down(less)
+		if pos := a.down(less); float64(a.gain().total()-a.steps[pos].total()) <= most {
+			return pos
+		}
+		return a.pos
 	}
+
+	peak = agcPeak(peak, a.gain())
 
 	if peak >= agcLowDBFS {
 		a.lowSince = time.Time{}
 		return a.pos
 	}
 	if a.lowSince.IsZero() {
-		// The run starts with this window, about a window before it ended
-		a.lowSince = l.end.Add(-agcWindowFramesSX1255 * time.Second / sampleRateSX1255)
+		a.lowSince = l.start
 		a.lowPeak = peak
 	}
 	a.lowPeak = max(a.lowPeak, peak)
@@ -288,7 +333,7 @@ func (a *agcLoop) changed(pos int, t time.Time) {
 
 // sx1255AGC connects the AGC to the modem: the capture goroutine sends it
 // levels, its own goroutine decides and writes the gains, so the capture
-// goroutine never waits for SPI (each register access takes about 10 ms).
+// goroutine never waits for SPI.
 type sx1255AGC struct {
 	levels chan agcLevel
 	meter  agcMeter // capture goroutine only

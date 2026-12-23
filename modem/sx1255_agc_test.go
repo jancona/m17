@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jancona/m17"
 	"gopkg.in/ini.v1"
 )
 
@@ -56,30 +57,38 @@ func rawIQ(n int, i, q int32) []byte {
 
 func TestAGCMeter(t *testing.T) {
 	var mt agcMeter
-	now := time.Now()
-	// Windows are whole reads: two 20 ms reads are not enough, the third
+	start := time.Unix(1000, 0)
+	read := time.Duration(captureReadFramesSX1255) * time.Second / sampleRateSX1255
+	now := start.Add(read)
+	// Windows are whole reads: six 8 ms reads are not enough, the seventh
 	// completes the window
-	for k := 0; k < 2; k++ {
+	for k := 0; k < 6; k++ {
 		if _, ok := mt.add(rawIQ(captureReadFramesSX1255, 1000, -1000), now); ok {
 			t.Fatalf("window complete after %d reads", k+1)
 		}
+		now = now.Add(read)
 	}
 	// Half scale, in Q and negative: -6 dBFS
 	l, ok := mt.add(rawIQ(captureReadFramesSX1255, 10, math.MinInt32/2), now)
 	if !ok {
-		t.Fatal("window not complete after 3 reads")
+		t.Fatal("window not complete after 7 reads")
 	}
-	if math.Abs(l.peakDB-(-6.02)) > 0.01 || !l.end.Equal(now) {
-		t.Errorf("level = %+v, want -6.02 dBFS at %v", l, now)
+	if math.Abs(l.peakDB-(-6.02)) > 0.01 || !l.end.Equal(now) || !l.start.Equal(start) {
+		t.Errorf("level = %+v, want -6.02 dBFS from %v to %v", l, start, now)
 	}
-	// The next window starts afresh; the most negative sample is full scale
-	// and must not overflow
-	for k := 0; k < 2; k++ {
-		mt.add(rawIQ(captureReadFramesSX1255, 0, 0), now)
+	// The next window starts afresh; a strong read ends it at once, and the
+	// most negative sample is full scale and must not overflow
+	mt.add(rawIQ(captureReadFramesSX1255, 0, 0), now)
+	l, ok = mt.add(rawIQ(captureReadFramesSX1255, math.MinInt32, 0), now.Add(read))
+	if !ok || math.Abs(l.peakDB) > 0.001 || !l.start.Equal(now.Add(-read)) {
+		t.Errorf("full-scale read: complete %v, level %+v, want 0 dBFS from %v", ok, l, now.Add(-read))
 	}
-	l, _ = mt.add(rawIQ(captureReadFramesSX1255, math.MinInt32, 0), now)
-	if math.Abs(l.peakDB) > 0.001 {
-		t.Errorf("full scale = %.3f dBFS, want 0", l.peakDB)
+	// At -6 dBFS the window goes on; just above, it ends
+	if _, ok := mt.add(rawIQ(captureReadFramesSX1255, int32(agcHighPeak), 0), now); ok {
+		t.Error("a read at -6 dBFS ended the window")
+	}
+	if l, ok := mt.add(rawIQ(captureReadFramesSX1255, int32(agcHighPeak)+1000, 0), now); !ok || math.Abs(l.peakDB-agcHighDBFS) > 0.01 {
+		t.Errorf("a read just above -6 dBFS: complete %v, level %+v", ok, l)
 	}
 	if peakDBFS(0) > -150 {
 		t.Errorf("silence = %.1f dBFS", peakDBFS(0))
@@ -103,10 +112,16 @@ func newAGCRun(t *testing.T, maxPGA uint8) *agcRun {
 
 func (r *agcRun) wait(d time.Duration) { r.now = r.now.Add(d) }
 
-// level feeds one 60 ms window and returns the gain afterwards.
+// window is a level measured over the 50 ms up to end.
+func window(db float64, end time.Time) agcLevel {
+	return agcLevel{peakDB: db, start: end.Add(-50 * time.Millisecond), end: end}
+}
+
+// level feeds one 50 ms window, 60 ms after the last, and returns the gain
+// afterwards.
 func (r *agcRun) level(db float64) agcGain {
 	r.wait(60 * time.Millisecond)
-	if pos := r.a.level(agcLevel{peakDB: db, end: r.now}, r.now); pos != r.a.pos {
+	if pos := r.a.level(window(db, r.now), r.now); pos != r.a.pos {
 		r.a.changed(pos, r.now)
 	}
 	return r.a.gain()
@@ -122,28 +137,54 @@ func (r *agcRun) expect(db float64, want agcGain) {
 func TestAGCAttack(t *testing.T) {
 	r := newAGCRun(t, 0)
 	r.expect(-20, agcGain{48, 24}) // in the window: no change
-	r.expect(0, agcGain{36, 24})   // clipping: 12 dB less
-	// Within the settle time the levels still show the old gain
-	r.expect(0, agcGain{36, 24})
-	r.expect(0, agcGain{36, 24})
+	r.expect(-2, agcGain{0, 24})   // overload: 48 dB less
+	// A window that started before the change had settled shows the old gain
+	r.expect(0, agcGain{0, 24})
 	r.wait(agcSettleSX1255)
-	r.expect(0, agcGain{12, 24}) // still clipping: 24 dB less
+	r.expect(0, agcGain{0, 0}) // still overloaded: 24 dB more, the PGA below 24
 	r.wait(agcSettleSX1255)
-	r.expect(-3, agcGain{0, 24}) // 6 dB less: the LNA is at its least
-	r.wait(agcSettleSX1255)
-	r.expect(0, agcGain{0, 12}) // then the PGA below 24
-	r.wait(agcSettleSX1255)
-	// Below PGA 24 a level reads (24 - PGA) dB higher: -14 dBFS at PGA 12 is
-	// -2, so 6 dB less
-	r.expect(-14, agcGain{0, 6})
-	r.wait(agcSettleSX1255)
-	// -32 dBFS at PGA 6 is -14: in the window, no change however long
-	for k := 0; k < 40; k++ {
-		r.expect(-32, agcGain{0, 6})
+	r.expect(0, agcGain{0, 0}) // nothing left to take
+}
+
+// stepAt puts r at gain g, settled.
+func (r *agcRun) stepAt(g agcGain) {
+	r.t.Helper()
+	i := slices.Index(r.a.steps, g)
+	if i < 0 {
+		r.t.Fatalf("no step %v", g)
 	}
-	r.expect(-10, agcGain{0, 0})
+	r.a.changed(i, r.now)
 	r.wait(agcSettleSX1255)
-	r.expect(-10, agcGain{0, 0}) // nothing left to take
+}
+
+// Below PGA 24 a cut cannot relieve the stage before the PGA, only the ADC,
+// so cuts go by the ADC's level.
+func TestAGCCutBelowPGA24(t *testing.T) {
+	r := newAGCRun(t, 0)
+	r.stepAt(agcGain{0, 12})
+	// -16 dBFS at PGA 12 is no reason for a cut, however long it lasts. Read
+	// as with PGA 24, -4, it was: each cut left the reading as it was, and the
+	// PGA went all the way down.
+	for k := 0; k < 40; k++ {
+		r.expect(-16, agcGain{0, 12})
+	}
+	r.expect(-4, agcGain{0, 6}) // 6 dB less
+	r.wait(agcSettleSX1255)
+	r.expect(-1, agcGain{0, 0}) // overloaded: what is left
+}
+
+// A trim, short of overload, takes no step bigger than 6 dB for 2 dB asked
+// for, or 12 dB for 6: at LNA 12 the next step down is 12 dB, too big for a
+// 2 dB trim in the middle of a packet.
+func TestAGCTrimStepLimit(t *testing.T) {
+	r := newAGCRun(t, 0)
+	r.stepAt(agcGain{12, 24})
+	for k := 0; k < 40; k++ {
+		r.expect(-10, agcGain{12, 24}) // 2 dB asked for, 12 the next step
+	}
+	r.expect(-5, agcGain{0, 24}) // 6 dB asked for: 12 is allowed
+	r.wait(agcSettleSX1255)
+	r.expect(-10, agcGain{0, 22}) // the PGA has 2 dB steps
 }
 
 func TestAGCReleaseBelowPGA24(t *testing.T) {
@@ -172,65 +213,69 @@ func TestAGCSmallSteps(t *testing.T) {
 
 func TestAGCRelease(t *testing.T) {
 	r := newAGCRun(t, 0)
-	r.expect(0, agcGain{36, 24})
-	r.wait(agcSettleSX1255)
-	r.expect(0, agcGain{12, 24})
+	r.expect(0, agcGain{0, 24})
 	r.wait(agcSettleSX1255)
 
 	// Quiet, but not for a second yet
 	for k := 0; k < 15; k++ {
-		r.expect(-55, agcGain{12, 24})
+		r.expect(-55, agcGain{0, 24})
 	}
 	// After a second below -30 dBFS, as much back as brings the loudest
-	// peak of that second, -50, to -20: 30 dB, from 36 to 66 in all
-	r.expect(-50, agcGain{12, 24})
-	r.expect(-55, agcGain{42, 24})
+	// peak of that second, -50, to -20: 30 dB, from 24 to 54 in all, and
+	// the steps are 48 and 60
+	r.expect(-50, agcGain{0, 24})
+	r.expect(-55, agcGain{24, 24})
 }
 
 func TestAGCReleaseAtLeastOneStep(t *testing.T) {
 	r := newAGCRun(t, 0)
-	r.expect(0, agcGain{36, 24})
+	r.expect(0, agcGain{0, 24})
 	r.wait(agcSettleSX1255)
-	// -31 dBFS asks for 11 dB, less than the 6 + 6 to the top, but the
-	// first step is within it
-	for k := 0; k < 20 && r.a.gain() == (agcGain{36, 24}); k++ {
+	// -31 dBFS asks for 11 dB, less than the 12 of the next step up, but
+	// that step is taken
+	for k := 0; k < 20 && r.a.gain() == (agcGain{0, 24}); k++ {
 		r.level(-31)
 	}
-	if g := r.a.gain(); g != (agcGain{42, 24}) {
-		t.Fatalf("gain %v, want LNA 42", g)
+	if g := r.a.gain(); g != (agcGain{12, 24}) {
+		t.Fatalf("gain %v, want LNA 12", g)
 	}
 	r.wait(agcSettleSX1255)
 	// -21 dBFS is not quiet: no change however long it lasts
 	for k := 0; k < 40; k++ {
-		r.expect(-21, agcGain{42, 24})
+		r.expect(-21, agcGain{12, 24})
 	}
 }
 
 func TestAGCReleaseInterrupted(t *testing.T) {
 	r := newAGCRun(t, 0)
-	r.expect(0, agcGain{36, 24})
+	r.expect(0, agcGain{0, 24})
 	r.wait(agcSettleSX1255)
 	for k := 0; k < 12; k++ {
-		r.expect(-50, agcGain{36, 24})
+		r.expect(-50, agcGain{0, 24})
 	}
 	// A level in the window restarts the second
-	r.expect(-25, agcGain{36, 24})
+	r.expect(-25, agcGain{0, 24})
 	for k := 0; k < 12; k++ {
-		r.expect(-50, agcGain{36, 24})
+		r.expect(-50, agcGain{0, 24})
 	}
 }
 
 func TestAGCIgnoresStaleAndHeld(t *testing.T) {
 	a := newAGCLoop(48, 0, time.Second)
 	now := time.Unix(1000, 0)
-	if pos := a.level(agcLevel{peakDB: 0, end: now.Add(-agcStaleSX1255 - time.Millisecond)}, now); pos != 0 {
+	if pos := a.level(window(0, now.Add(-agcStaleSX1255-time.Millisecond)), now); pos != 0 {
 		t.Errorf("stale level changed the gain to step %d", pos)
 	}
 	a.hold(now.Add(time.Second))
-	if pos := a.level(agcLevel{peakDB: 0, end: now}, now); pos != 0 {
+	if pos := a.level(window(0, now), now); pos != 0 {
 		t.Errorf("held level changed the gain to step %d", pos)
 	}
-	if pos := a.level(agcLevel{peakDB: 0, end: now.Add(time.Second)}, now.Add(time.Second)); pos == 0 {
+	// A window that ends after the hold but started within it is held too
+	if pos := a.level(window(0, now.Add(time.Second+40*time.Millisecond)), now.Add(time.Second)); pos != 0 {
+		t.Errorf("window started in the hold changed the gain to step %d", pos)
+	}
+	end := now.Add(time.Second + 50*time.Millisecond)
+	if pos := a.level(window(0, end), end); pos == 0 {
 		t.Error("level after the hold did not change the gain")
 	}
 }
@@ -238,7 +283,8 @@ func TestAGCIgnoresStaleAndHeld(t *testing.T) {
 func TestSX1255AGCHoldsDuringTX(t *testing.T) {
 	g := newSX1255AGC()
 	now := time.Now()
-	read := rawIQ(captureReadFramesSX1255, math.MaxInt32, 0)
+	read := rawIQ(captureReadFramesSX1255, math.MaxInt32/2, 0)
+	reads := agcWindowFramesSX1255/captureReadFramesSX1255 + 1 // one window
 	g.holdTX()
 	for k := 0; k < 10; k++ {
 		g.measure(read, now)
@@ -255,14 +301,14 @@ func TestSX1255AGCHoldsDuringTX(t *testing.T) {
 		t.Fatalf("%d levels measured just after transmitting", len(g.levels))
 	}
 	later := time.Now().Add(agcTXHoldSX1255)
-	for k := 0; k < 3; k++ {
+	for k := 0; k < reads; k++ {
 		g.measure(read, later)
 	}
 	if len(g.levels) != 1 {
 		t.Fatalf("%d levels after the hold, want 1", len(g.levels))
 	}
 	// A full channel drops levels rather than block the capture goroutine
-	for k := 0; k < 30; k++ {
+	for k := 0; k < 10*reads; k++ {
 		g.measure(read, later)
 	}
 	if len(g.levels) != cap(g.levels) {
@@ -304,8 +350,12 @@ func expectGain(t *testing.T, gains chan agcGain, want agcGain) {
 	}
 }
 
-// waitSettle waits until the AGC uses levels again after a change.
-func waitSettle() { time.Sleep(agcSettleSX1255 + 20*time.Millisecond) }
+// waitSettle waits until the AGC uses levels again after a change: until
+// a window of now (see now) starts after it has settled.
+func waitSettle() { time.Sleep(agcSettleSX1255 + 70*time.Millisecond) }
+
+// now is a window ending now.
+func now(db float64) agcLevel { return window(db, time.Now()) }
 
 func TestSX1255AGCRun(t *testing.T) {
 	g := newSX1255AGC()
@@ -317,8 +367,8 @@ func TestSX1255AGCRun(t *testing.T) {
 	}
 
 	waitSettle()
-	g.levels <- agcLevel{peakDB: 0, end: time.Now()}
-	expectGain(t, gains, agcGain{36, 24})
+	g.levels <- now(0)
+	expectGain(t, gains, agcGain{0, 24})
 	if g.raisedSince(&seen) {
 		t.Fatal("a cut re-armed the AFC: the carrier really is there")
 	}
@@ -326,7 +376,7 @@ func TestSX1255AGCRun(t *testing.T) {
 	// A second of quiet gives gain back, which must re-arm the AFC
 	waitSettle()
 	for end := time.Now().Add(1200 * time.Millisecond); time.Now().Before(end); time.Sleep(60 * time.Millisecond) {
-		g.levels <- agcLevel{peakDB: -50, end: time.Now()}
+		g.levels <- now(-70) // 50 dB to -20 dBFS: all of it
 	}
 	expectGain(t, gains, agcGain{48, 24})
 	if !g.raisedSince(&seen) {
@@ -370,7 +420,7 @@ func TestSX1255AGCLogging(t *testing.T) {
 	expectGain(t, gains, agcGain{48, 24}) // fails
 	// Held for agcRetrySX1255 after a failure: these levels write nothing
 	for k := 0; k < 5; k++ {
-		g.levels <- agcLevel{peakDB: 0, end: time.Now()}
+		g.levels <- now(0)
 		time.Sleep(60 * time.Millisecond)
 	}
 	select {
@@ -380,15 +430,15 @@ func TestSX1255AGCLogging(t *testing.T) {
 	}
 	fail.Store(false)
 	time.Sleep(agcRetrySX1255)
-	// Three cuts in a row, then quiet: one INFO line for all three
-	for _, want := range []agcGain{{36, 24}, {12, 24}, {0, 12}} {
-		g.levels <- agcLevel{peakDB: 0, end: time.Now()}
+	// Two cuts in a row, then quiet: one INFO line for both
+	for _, want := range []agcGain{{0, 24}, {0, 0}} {
+		g.levels <- now(0)
 		expectGain(t, gains, want)
 		waitSettle()
 	}
 	for end := time.Now().Add(agcCutLogSX1255 + 100*time.Millisecond); time.Now().Before(end); time.Sleep(60 * time.Millisecond) {
-		// -35 dBFS at PGA 12 reads as -23: no change
-		g.levels <- agcLevel{peakDB: -35, end: time.Now()}
+		// -45 dBFS at PGA 0 reads as -21: no change
+		g.levels <- now(-45)
 	}
 	g.stop()
 	<-done
@@ -404,10 +454,10 @@ func TestSX1255AGCLogging(t *testing.T) {
 	if n := count("[INFO] SX1255 AGC: strong signal"); n != 1 {
 		t.Errorf("%d INFO lines for the cuts, want 1:\n%s", n, out)
 	}
-	if !strings.Contains(out, "to LNA 0 / PGA 12 dB in 3 steps") {
-		t.Errorf("the summary doesn't sum up the three cuts:\n%s", out)
+	if !strings.Contains(out, "to LNA 0 / PGA 0 dB in 2 steps") {
+		t.Errorf("the summary doesn't sum up the two cuts:\n%s", out)
 	}
-	if n := count("[DEBUG] SX1255 AGC: peak"); n != 3 {
+	if n := count("[DEBUG] SX1255 AGC: peak"); n != 2 {
 		t.Errorf("%d DEBUG lines, want one per change:\n%s", n, out)
 	}
 }
@@ -507,16 +557,17 @@ func TestAGCDefaultRelease(t *testing.T) {
 	a := newAGCLoop(48, 0, agcReleaseSX1255)
 	now := time.Unix(1000, 0)
 	a.changed(a.down(12), now)
+	now = now.Add(agcSettleSX1255)
 	cut := a.pos
 	for k := 1; k <= 160; k++ { // 9.6 s of quiet
 		now = now.Add(60 * time.Millisecond)
-		if pos := a.level(agcLevel{peakDB: -50, end: now}, now); pos != cut {
+		if pos := a.level(window(-50, now), now); pos != cut {
 			t.Fatalf("gain given back after %v of quiet", time.Duration(k)*60*time.Millisecond)
 		}
 	}
 	for k := 0; k < 10; k++ {
 		now = now.Add(60 * time.Millisecond)
-		if pos := a.level(agcLevel{peakDB: -50, end: now}, now); pos != cut {
+		if pos := a.level(window(-50, now), now); pos != cut {
 			return
 		}
 	}
@@ -530,6 +581,94 @@ func TestAGCOnlySX1255(t *testing.T) {
 		has := slices.ContainsFunc(keys, func(k modemKey) bool { return k.name == "AGC" || k.name == "AGCRelease" })
 		if has != (typ == "sx1255") {
 			t.Errorf("modem type %s reads the AGC settings: %v", typ, has)
+		}
+	}
+}
+
+// TestSX1255StrongPacket: an SMS from a handheld next to the hotspot arrives
+// at full gain and overloads the receiver, which clips unevenly, as the
+// SX1255 does: at -1.0 but +0.86. A packet has one LSF, 40 ms after its
+// preamble starts, so the AGC must cut the gain before then, and what the
+// clipping leaves behind must not spoil the rest. With the IQ DC removal
+// averaging the clipped samples in, 10 ms of clipping left enough DC to lose
+// the packet on the hardware, at -30 dBFS after the cut.
+func TestSX1255StrongPacket(t *testing.T) {
+	p := testPacket(t)
+	bursts, err := packetBursts(*p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &SX1255{
+		txMod:       NewBasebandModulator(),
+		txResampler: NewRationalResampler(125, 24),
+		txFMMod:     NewBatchFMModulator(sampleRateSX1255),
+	}
+	var sig []complex128
+	if err := m.modulateBursts(bursts, true, func(iq []complex128) error { sig = append(sig, iq...); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	const ms = sampleRateSX1255 / 1000
+	// receive is the IQ at the receiver: 200 ms of noise, then the packet,
+	// 12 dB over full scale until the cut, cutMS in, and 48 dB less after
+	receive := func(cutMS int) []complex128 {
+		r := rand.New(rand.NewSource(1))
+		noise := 1e-3
+		var iq []complex128
+		for range 200 * ms {
+			iq = append(iq, complex(r.NormFloat64()*noise, r.NormFloat64()*noise))
+		}
+		for n, s := range append(sig, make([]complex128, 200*ms)...) {
+			amp, nz := 4.0, noise
+			if n >= cutMS*ms {
+				amp, nz = amp/251, nz/251 // 48 dB less: -36 dBFS
+			}
+			v := s*complex(amp, 0) + complex(r.NormFloat64()*nz, r.NormFloat64()*nz)
+			clip := func(x float64) float64 { return min(max(x, -1), 0.86) }
+			iq = append(iq, complex(clip(real(v)), clip(imag(v))))
+		}
+		return iq
+	}
+	for _, tc := range []struct {
+		cutMS  int
+		dcClip float64
+		want   bool
+	}{
+		{5, dcClipSX1255, true},
+		{10, dcClipSX1255, true},
+		{20, dcClipSX1255, true},
+		{10, 0, false}, // every sample in the DC average, as before
+	} {
+		rx := newSX1255RX()
+		rx.dc.clip = tc.dcClip
+		got := 0
+		var text string
+		dec := m17.NewDecoder(
+			func(lsf m17.LSF, ber float64) error { return nil },
+			func(lsf m17.LSF, payload []byte, sid, fn uint16, ber float64) error { return nil },
+			func(lsf m17.LSF, ber float64) error { return nil },
+			func(lsf m17.LSF, sid, fn uint16, ber float64) error { return nil },
+			func(lsf m17.LSF, payload []byte, ber float64) error { got++; text = string(payload); return nil },
+		)
+		var syms []m17.Symbol
+		for block := range slices.Chunk(receive(tc.cutMS), captureReadFramesSX1255) {
+			for _, s := range rx.Process(block) {
+				syms = append(syms, m17.Symbol(s))
+			}
+		}
+		const sps = 5
+		need := 2*(m17.SymbolsPerFrame*sps) + 16*sps
+		for off := 0; off+need < len(syms); {
+			dist, typ, dc := syncDistance(syms, off, sps)
+			if dist >= syncThreshold(typ) {
+				off++
+				continue
+			}
+			rest, pld, _ := extractPayload(dist, dc, typ, syms[off:], sps)
+			dec.DecodeFrame(typ, pld)
+			off += len(syms[off:]) - len(rest)
+		}
+		if (got == 1) != tc.want {
+			t.Errorf("cut %d ms in, DC clip %.2f: %d packets (%q), want decoded %v", tc.cutMS, tc.dcClip, got, text, tc.want)
 		}
 	}
 }

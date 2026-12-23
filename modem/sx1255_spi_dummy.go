@@ -18,7 +18,9 @@ func (s *spiDevice) writeReg(_, _ byte) error { return nil }
 func (s *spiDevice) readReg(_ byte) (byte, error) {
 	return expectedVersionSX1255, nil // return expected version so init doesn't fail
 }
-func (s *spiDevice) close() error { return nil }
+func (s *spiDevice) writeRegNow(a, v byte) error     { return s.writeReg(a, v) }
+func (s *spiDevice) readRegNow(a byte) (byte, error) { return s.readReg(a) }
+func (s *spiDevice) close() error                    { return nil }
 
 func (m *SX1255) sx1255Init() error                   { return nil }
 func (m *SX1255) sx1255Reset() error                  { return nil }
