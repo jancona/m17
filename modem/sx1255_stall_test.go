@@ -15,7 +15,7 @@ import (
 )
 
 // fakeSX1255Regs is a register file in place of the chip: a write reads back,
-// and both PLLs are locked.
+// the receiver is configured and both PLLs are locked.
 type fakeSX1255Regs struct {
 	mu   sync.Mutex
 	regs [32]byte
@@ -24,6 +24,9 @@ type fakeSX1255Regs struct {
 func newFakeSX1255Regs() *fakeSX1255Regs {
 	f := &fakeSX1255Regs{}
 	f.regs[regPLLStatusSX1255] = 0x03
+	for _, r := range chipRegsSX1255 {
+		f.regs[r.addr] = r.want
+	}
 	return f
 }
 
