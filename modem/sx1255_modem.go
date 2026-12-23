@@ -12,7 +12,6 @@ import (
 
 	"github.com/jancona/m17"
 
-	"github.com/jancona/alsa"
 	"gopkg.in/ini.v1"
 )
 
@@ -67,6 +66,12 @@ const (
 	regI2SRate1SX1255   = 0x13
 )
 
+// What sx1255SetRate sets the I2S registers to; see there.
+const (
+	i2sRate0SX1255 = 0x22
+	i2sRate1SX1255 = 0x2C
+)
+
 // SX1255 control register (0x00) bits
 const (
 	// modeRefEnableSX1255 powers the reference oscillator and PLL bias. Nothing
@@ -116,10 +121,18 @@ type SX1255 struct {
 	spi      sx1255Regs
 	resetPin gpioLine
 
+	// watch configures the chip again if it is reset; see sx1255_watch.go.
+	// chipMutex keeps that apart from TX on and off and the AGC's gain
+	// changes. It guards the fields below it, and is taken after txMutex.
+	watch     chipWatchSX1255
+	chipMutex sync.Mutex
+	txOn      bool     // setTX has TX on
+	agcGain   *agcGain // the last gain set by the AGC; nil if none
+
 	// captDev is swapped out by captureLoop when it has to reopen a wedged
 	// device, so it is guarded by captMutex. Use captureDevice()/setCaptureDevice().
 	captMutex sync.Mutex
-	captDev   *alsa.Device
+	captDev   pcmCapture
 
 	playDev   pcmPlayback
 	rxSamples *rxQueue[byte] // raw IQ, as read from ALSA
@@ -158,6 +171,8 @@ type SX1255 struct {
 	txFMMod     *BatchFMModulator
 
 	// Configuration
+	rxFreq       uint32 // Hz, corrected
+	txFreq       uint32
 	spiPath      string
 	gpioChip     string
 	resetPinN    int
@@ -206,6 +221,8 @@ func NewSX1255(
 
 	m := &SX1255{
 		txState:      txIdleSX1255,
+		rxFreq:       rxFrequency + uint32(frequencyCorr),
+		txFreq:       txFrequency + uint32(frequencyCorr),
 		duplex:       duplex,
 		rxSamples:    newRXQueue[byte]("SX1255", sampleRateSX1255*bytesPerIQSX1255, 500*time.Millisecond),
 		spiPath:      spiPath,
@@ -222,6 +239,7 @@ func NewSX1255(
 		mixerGain:    float32(mixerGain),
 	}
 	m.txCond = sync.NewCond(&m.txMutex)
+	m.watch.init() // before the capture goroutine starts, too
 	if agcOn {
 		// Before the capture goroutine starts, which feeds it
 		m.agc = newSX1255AGC()
@@ -242,38 +260,11 @@ func NewSX1255(
 		return nil, fmt.Errorf("SX1255 GPIO setup: %w", err)
 	}
 
-	// Reset and configure the chip, then confirm the RX PLL actually locked.
-	// The SX1255 is the I2S bus master, so an unlocked RX PLL means no BCLK/WS
-	// and an ALSA capture device that can never deliver a sample — better to
-	// fail loudly here than to run for hours looking healthy but deaf.
-	err = m.configure(rxFrequency+uint32(frequencyCorr), txFrequency+uint32(frequencyCorr))
+	err = m.bringUp()
 	if err != nil {
 		m.spi.close()
 		return nil, err
 	}
-	if !m.sx1255WaitPLLLock(false, pllLockTimeoutSX1255) {
-		log.Print("[WARN] SX1255 RX PLL not locked, retrying reset and configuration")
-		err = m.configure(rxFrequency+uint32(frequencyCorr), txFrequency+uint32(frequencyCorr))
-		if err != nil {
-			m.spi.close()
-			return nil, err
-		}
-		if !m.sx1255WaitPLLLock(false, pllLockTimeoutSX1255) {
-			m.spi.close()
-			return nil, errors.New("SX1255 RX PLL failed to lock: chip is producing no I2S clock — check the reference oscillator and supply")
-		}
-	}
-	// TX PLL lock is deliberately not checked here: the TX path is disabled
-	// until startTX() enables it, so its PLL cannot be locked yet. It is
-	// checked in startTX() instead.
-
-	// Wait for the I2S clock to stabilize before opening ALSA.
-	// The SX1255 is the I2S bus master; the BCM2835 I2S peripheral (slave)
-	// needs a stable BCLK/WS before it can synchronize. Without this delay,
-	// the first ALSA reads fail with EIO because the peripheral hasn't
-	// locked onto the external clock yet.
-	log.Print("[DEBUG] Waiting 500ms for I2S clock to stabilize...")
-	time.Sleep(500 * time.Millisecond)
 
 	// Open ALSA capture device and build RX DSP pipeline
 	err = m.openALSACapture()
@@ -294,8 +285,9 @@ func NewSX1255(
 	if m.agc != nil {
 		// From here on the AGC owns the receive gains. LNAGain and PGAGain
 		// are the most it uses, the PGA taken as at least 24 dB.
-		go m.agc.run(m.lnaGain, m.pgaGain, agcRelease, func(g agcGain) error { return m.sx1255SetRXGains(g.lna, g.pga) })
+		go m.agc.run(m.lnaGain, m.pgaGain, agcRelease, m.setAGCGain)
 	}
+	go m.watchChip(m.bringUp)
 
 	log.Printf("[INFO] SX1255 modem initialized: RX=%d Hz, TX=%d Hz, ALSA Capture=%s, ALSA Playback=%s", rxFrequency, txFrequency, alsaCapture, alsaPlayback)
 	return m, nil
@@ -336,6 +328,39 @@ func (m *SX1255) initTX() {
 	m.txTimer.Stop() // don't start until we actually TX
 	m.txStallTimer = time.AfterFunc(txStallSX1255, m.endStalledStream)
 	m.txStallTimer.Stop()
+}
+
+// bringUp configures the chip, at startup and after it was reset, and waits
+// until it clocks the I2S bus.
+func (m *SX1255) bringUp() error {
+	// Reset and configure the chip, then confirm the RX PLL actually locked.
+	// The SX1255 is the I2S bus master, so an unlocked RX PLL means no BCLK/WS
+	// and an ALSA capture device that can never deliver a sample — better to
+	// fail loudly here than to run for hours looking healthy but deaf.
+	if err := m.configure(m.rxFreq, m.txFreq); err != nil {
+		return err
+	}
+	if !m.sx1255WaitPLLLock(false, pllLockTimeoutSX1255) {
+		log.Print("[WARN] SX1255 RX PLL not locked, retrying reset and configuration")
+		if err := m.configure(m.rxFreq, m.txFreq); err != nil {
+			return err
+		}
+		if !m.sx1255WaitPLLLock(false, pllLockTimeoutSX1255) {
+			return errors.New("SX1255 RX PLL failed to lock: chip is producing no I2S clock — check the reference oscillator and supply")
+		}
+	}
+	// TX PLL lock is deliberately not checked here: the TX path is disabled
+	// until startTX() enables it, so its PLL cannot be locked yet. It is
+	// checked in startTX() instead.
+
+	// Wait for the I2S clock to stabilize before using ALSA.
+	// The SX1255 is the I2S bus master; the BCM2835 I2S peripheral (slave)
+	// needs a stable BCLK/WS before it can synchronize. Without this delay,
+	// the first ALSA reads fail with EIO because the peripheral hasn't
+	// locked onto the external clock yet.
+	log.Print("[DEBUG] Waiting 500ms for I2S clock to stabilize...")
+	time.Sleep(500 * time.Millisecond)
+	return nil
 }
 
 // configure resets the SX1255 and applies the full register configuration:
@@ -421,6 +446,8 @@ func (m *SX1255) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 
 // Start enables the RX path.
 func (m *SX1255) Start() error {
+	m.chipMutex.Lock()
+	defer m.chipMutex.Unlock()
 	return m.sx1255EnableRX(true)
 }
 
@@ -431,6 +458,9 @@ func (m *SX1255) Start() error {
 // and exits, so leaving the chip in its post-reset default state is the point.
 // Anything that wants a working radio afterwards should call configure().
 func (m *SX1255) Reset() error {
+	m.watch.stop() // it would configure the chip again
+	m.chipMutex.Lock()
+	defer m.chipMutex.Unlock()
 	// sx1255Init begins with a hardware reset, so calling sx1255Reset first
 	// would reset the chip twice.
 	return m.sx1255Init()
@@ -438,12 +468,15 @@ func (m *SX1255) Reset() error {
 
 // Close shuts down the SX1255 modem, releasing all resources.
 func (m *SX1255) Close() error {
+	m.watch.stop()
 	if m.agc != nil {
 		m.agc.stop()
 	}
 	m.stopTX()
+	m.chipMutex.Lock()
 	m.sx1255EnableRX(false)
 	m.sx1255EnableTX(false)
+	m.chipMutex.Unlock()
 	if m.txTimer != nil {
 		m.txTimer.Stop()
 	}
@@ -480,6 +513,9 @@ func (m *SX1255) startTX(txState int) (bool, error) {
 	for m.txState != txIdleSX1255 {
 		m.txCond.Wait() // blocks until Broadcast()
 	}
+	if m.watch.state.Load() == chipLostSX1255 {
+		return false, errChipLostSX1255
+	}
 	log.Printf("[DEBUG] SX1255 TX on")
 
 	// Return the ALSA playback device to PREPARED for a fresh transmission.
@@ -504,7 +540,7 @@ func (m *SX1255) startTX(txState int) (bool, error) {
 	if m.agc != nil {
 		m.agc.holdTX()
 	}
-	err := m.sx1255EnableTX(true)
+	err := m.setTX(true)
 	if err != nil {
 		m.unmuteRX()
 		if m.agc != nil {
@@ -557,7 +593,7 @@ func (m *SX1255) stopTX() {
 	// endTXWait after stopTX was called, which left about 200 ms of bare
 	// carrier after every transmission.
 	time.Sleep(txTailSX1255)
-	if err := m.sx1255EnableTX(false); err != nil {
+	if err := m.setTX(false); err != nil {
 		log.Printf("[WARN] SX1255 disable TX: %v", err)
 	}
 	m.unmuteRX()
@@ -618,6 +654,11 @@ func (m *SX1255) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	m.txStreamMutex.Lock()
 	defer m.txStreamMutex.Unlock()
 	firstFrame, err := m.startTX(txStreamSX1255)
+	if errors.Is(err, errChipLostSX1255) {
+		// Drop the frame. The loss is logged already, and an error would be
+		// for every frame; the stream starts once the chip is back.
+		return nil
+	}
 	if err != nil {
 		return err
 	}

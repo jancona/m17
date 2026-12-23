@@ -224,7 +224,7 @@ func (m *SX1255) sx1255SetRate() error {
 	//   bit 2:   IISM_truncation  = 1  → MSB-aligned (LSB truncated)
 	//   Decimation factor R = 8 × 3^0 × 2^5 = 256
 	//   Sample rate = 32 MHz / 256 = 125 kSa/s
-	err := m.spi.writeReg(regI2SRate1SX1255, 0x2C)
+	err := m.spi.writeReg(regI2SRate1SX1255, i2sRate1SX1255)
 	if err != nil {
 		return fmt.Errorf("SX1255 set rate reg 0x13: %w", err)
 	}
@@ -233,7 +233,7 @@ func (m *SX1255) sx1255SetRate() error {
 	//   bit 6:   iism_tx_disable  = 0  → TX I2S enabled
 	//   bit 5-4: iism_mode        = 2  → Mode B2 (standard I2S)
 	//   bit 3-0: iism_clk_div     = 2  → XTAL / 4 = 8 MHz CLK_OUT
-	err = m.spi.writeReg(regI2SRate0SX1255, 0x22)
+	err = m.spi.writeReg(regI2SRate0SX1255, i2sRate0SX1255)
 	if err != nil {
 		return fmt.Errorf("SX1255 set rate reg 0x12: %w", err)
 	}

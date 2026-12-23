@@ -126,6 +126,15 @@ type pcmPlayback interface {
 	Close()
 }
 
+// pcmCapture is the part of an ALSA capture device that captureLoop uses.
+// It is an *alsa.Device, but for tests.
+type pcmCapture interface {
+	Read(buf []byte) error
+	Drop() error
+	Prepare() error
+	Close()
+}
+
 // recoverALSA returns a device to the PREPARED state after an xrun.
 //
 // Device.Prepare() issues SNDRV_PCM_IOCTL_HW_PARAMS first, and the kernel only
@@ -212,7 +221,7 @@ func sx1255OpenCapture(deviceHint string) (*alsa.Device, error) {
 
 // captureLoop reads IQ samples from ALSA and queues them, as they are, for the
 // receive chain.
-func (m *SX1255) captureLoop(dev *alsa.Device) {
+func (m *SX1255) captureLoop(dev pcmCapture) {
 	// Pin this goroutine to an OS thread for real-time audio performance
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -254,10 +263,20 @@ func (m *SX1255) captureLoop(dev *alsa.Device) {
 
 	consecutiveErrors := 0
 	backoff := captureBackoffMinSX1255
+	var rate captureRate
 
 	for {
-		err := dev.Read(readBuf)
+		var err error
+		if m.watch.state.CompareAndSwap(chipRestartSX1255, chipOKSX1255) {
+			err = recoverALSA(dev)
+			rate = captureRate{}
+		}
+		if err == nil {
+			err = dev.Read(readBuf)
+		}
 		if err != nil {
+			m.watch.request() // the chip may have been reset
+			rate = captureRate{}
 			consecutiveErrors++
 			// Log the first few, then only occasionally: a dead I2S clock
 			// produces one of these every read, indefinitely.
@@ -291,6 +310,9 @@ func (m *SX1255) captureLoop(dev *alsa.Device) {
 		}
 		consecutiveErrors = 0
 		backoff = captureBackoffMinSX1255
+		if rate.tooFast(captureReadFramesSX1255, time.Now()) {
+			m.watch.request()
+		}
 
 		if rawIQ != nil {
 			n := min(len(readBuf), rawIQLeft)
@@ -308,7 +330,8 @@ func (m *SX1255) captureLoop(dev *alsa.Device) {
 		// In simplex the receiver hears our own transmission. Dropping the
 		// samples, rather than zeroing them, leaves the DC removal and AFC
 		// estimates where they were before TX.
-		if m.rxMuted() {
+		// Those of a chip that was reset are no use, and come too fast.
+		if m.rxMuted() || m.watch.state.Load() != chipOKSX1255 {
 			if m.agc != nil {
 				m.agc.discard()
 			}
@@ -342,14 +365,14 @@ func (m *SX1255) openALSACapture() error {
 // setCaptureDevice records the live capture device. captureLoop may swap the
 // device out on reopen while Close() reads it from another goroutine, so the
 // handle is guarded.
-func (m *SX1255) setCaptureDevice(dev *alsa.Device) {
+func (m *SX1255) setCaptureDevice(dev pcmCapture) {
 	m.captMutex.Lock()
 	defer m.captMutex.Unlock()
 	m.captDev = dev
 }
 
 // captureDevice returns the live capture device, or nil if it is not open.
-func (m *SX1255) captureDevice() *alsa.Device {
+func (m *SX1255) captureDevice() pcmCapture {
 	m.captMutex.Lock()
 	defer m.captMutex.Unlock()
 	return m.captDev
@@ -528,6 +551,10 @@ func packIQ(iq []complex128) []byte {
 func (m *SX1255) sx1255WriteIQ(iq []complex128, what func() string) error {
 	buf := packIQ(iq)
 	frames := len(iq)
+	if m.watch.restartPlayback.Swap(false) {
+		// If this fails, so does the write, which tries again
+		_ = recoverALSA(m.playDev)
+	}
 	err := m.playDev.Write(buf, frames)
 	if err != nil {
 		if errors.Is(err, syscall.EPIPE) {
