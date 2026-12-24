@@ -349,6 +349,31 @@ func (m *MMDVM) setExit(exit bool) {
 	m.exit = exit
 	m.mutex.Unlock()
 }
+
+// minPayload is the shortest payload that modemReceive can use in a frame of
+// the given type. A shorter one means that the serial line corrupted it.
+func (m *MMDVM) minPayload(responseType byte) int {
+	switch responseType {
+	case mmdvmM17LinkSetup, mmdvmM17Stream, mmdvmM17Packet:
+		return 1 + m17.BytesPerFrame // a control byte, then the frame
+	case mmdvmGetStatus:
+		if m.protocolVersion == 2 {
+			return 10
+		}
+		return 3
+	case mmdvmNAK, mmdvmDebug2:
+		return 2
+	case mmdvmDebug3:
+		return 4
+	case mmdvmDebug4:
+		return 6
+	case mmdvmDebug5:
+		return 8
+	}
+	// Including mmdvmM17EOT, which the firmware sends with no payload
+	return 0
+}
+
 func (m *MMDVM) modemReceive() {
 	log.Printf("[DEBUG] modemReceive starting")
 	for !m.isExit() {
@@ -370,6 +395,8 @@ func (m *MMDVM) modemReceive() {
 			if !m.reconnect() {
 				break
 			}
+		} else if len(buf) < m.minPayload(responseType) {
+			log.Printf("[DEBUG] Dropped a modem frame too short for its type, type: %2x, buf: [% 2x]", responseType, buf)
 		} else {
 			switch responseType {
 			case mmdvmM17LinkSetup:
@@ -1046,6 +1073,13 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 		}
 		length = int(buffer[offset])
 		offset++
+		if length == 1 || length == 2 {
+			// The length counts the start, length and type bytes, so the
+			// line was corrupted, or we started reading partway through a
+			// frame. Drop it and look for the next frame start.
+			log.Printf("[DEBUG] getResponse dropped a frame with impossible length %d", length)
+			return responseType, nil, ErrMMDVMReadTimeout
+		}
 		if length == 0 {
 			state = mmdvmSerialStateLength2
 		} else {
