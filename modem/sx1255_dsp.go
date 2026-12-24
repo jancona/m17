@@ -12,10 +12,18 @@ import (
 
 // ComplexDCRemoval removes DC offset from a complex IQ stream using an
 // exponential moving average high-pass filter applied independently to I and Q.
+//
+// Samples with |I| or |Q| at or above clip are left out of the average. An
+// overloaded SX1255 compresses and clips unevenly, at -1.0 but about +0.86,
+// so an overloaded stretch has a large DC of its own. Averaged in, it
+// outlasts the overload: after the AGC's first cut, 10 ms of it left enough
+// DC to lose a packet's LSF on a signal at -30 dBFS. Those samples are
+// garbage anyway.
 type ComplexDCRemoval struct {
 	avgI  float64
 	avgQ  float64
 	alpha float64 // smoothing factor, e.g. 0.9999
+	clip  float64 // 0: average every sample
 	out   []complex128
 }
 
@@ -28,8 +36,10 @@ func (f *ComplexDCRemoval) Process(samples []complex128) []complex128 {
 	for n, sample := range samples {
 		i := real(sample)
 		q := imag(sample)
-		f.avgI = f.alpha*f.avgI + (1-f.alpha)*i
-		f.avgQ = f.alpha*f.avgQ + (1-f.alpha)*q
+		if f.clip == 0 || (math.Abs(i) < f.clip && math.Abs(q) < f.clip) {
+			f.avgI = f.alpha*f.avgI + (1-f.alpha)*i
+			f.avgQ = f.alpha*f.avgQ + (1-f.alpha)*q
+		}
 		f.out[n] = complex(i-f.avgI, q-f.avgQ)
 	}
 	return f.out

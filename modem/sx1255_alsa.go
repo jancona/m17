@@ -27,12 +27,19 @@ const (
 	// Power of two for BCM2835 compatibility.
 	captureBufferSizeSX1255 = 16384
 
-	// capturePeriodSizeSX1255 is the ALSA period size in frames.
+	// capturePeriodSizeSX1255 is the ALSA period size in frames, for
+	// playback.
 	capturePeriodSizeSX1255 = 4096
 
+	// captureRXPeriodSizeSX1255 is the ALSA period size in frames for
+	// capture: 8 ms. Samples reach the gateway a period at a time, so this
+	// bounds how soon the AGC can see a strong signal arrive; see
+	// sx1255_agc.go.
+	captureRXPeriodSizeSX1255 = 1024
+
 	// captureReadFramesSX1255 is how many frames each capture read asks for:
-	// 20 ms at the SX1255's true sample rate.
-	captureReadFramesSX1255 = sampleRateSX1255 * 20 / 1000
+	// 8 ms at the SX1255's true sample rate, about one period.
+	captureReadFramesSX1255 = sampleRateSX1255 * 8 / 1000
 
 	// rxScalingCoeffSX1255 scales the RRC matched-filter output so that symbols
 	// land on the ±1/±3 grid. It matters more than it looks: m17.SyncDistance
@@ -82,6 +89,13 @@ const (
 	// DC-balanced over a frame) and converging early enough in an over to catch
 	// the m17.LSF. 160 ms converges in about four frames.
 	basebandDCAvgCntSX1255 = 4000
+
+	// dcClipSX1255: IQ samples with |I| or |Q| above this are left out of
+	// the IQ DC average (see ComplexDCRemoval): -6 dBFS, the most the AGC
+	// leaves a signal at. Above it the receiver may be overloaded: it
+	// compresses before it clips, and 0.85, just below the +0.86 it clips at,
+	// still lost a packet to the DC its compressed samples left.
+	dcClipSX1255 = 0.5
 
 	// captureBackoffMinSX1255 and captureBackoffMaxSX1255 bound the retry delay
 	// after a failed capture recovery, so an unrecoverable device (for example a
@@ -203,7 +217,7 @@ func sx1255OpenCapture(deviceHint string) (*alsa.Device, error) {
 		bufSize = 0
 	}
 
-	periodSize, err := captureDevice.NegotiatePeriodSize(capturePeriodSizeSX1255, 2048, 1024)
+	periodSize, err := captureDevice.NegotiatePeriodSize(captureRXPeriodSizeSX1255, 2048, 4096)
 	if err != nil {
 		log.Printf("[DEBUG] ALSA: period size negotiation failed: %v, using default", err)
 		periodSize = 0
@@ -609,6 +623,7 @@ func newSX1255RX() *sx1255RX {
 func newSX1255RXTuned(basebandDCAvgCnt int, scalingCoeff float64) *sx1255RX {
 	// DC removal (exponential moving average high-pass)
 	dc := NewComplexDCRemoval(0.9999)
+	dc.clip = dcClipSX1255
 
 	// Polyphase decimating FIR: 125 kSa/s → 25 kSa/s
 	// Channel filter: 12.5 kHz bandwidth at 125 kSa/s input

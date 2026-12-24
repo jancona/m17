@@ -109,24 +109,41 @@ func (s *spiDevice) transfer(tx, rx []byte) error {
 }
 
 func (s *spiDevice) writeReg(addr, val byte) error {
-	tx := []byte{addr | 0x80, val}
-	rx := make([]byte, 2)
-	err := s.transfer(tx, rx)
-	if err != nil {
-		return fmt.Errorf("SPI write reg 0x%02X: %w", addr, err)
+	if err := s.writeRegNow(addr, val); err != nil {
+		return err
 	}
 	time.Sleep(10 * time.Millisecond) // match libsx1255 timing
 	return nil
 }
 
 func (s *spiDevice) readReg(addr byte) (byte, error) {
-	tx := []byte{addr & 0x7F, 0x00}
-	rx := make([]byte, 2)
-	err := s.transfer(tx, rx)
+	val, err := s.readRegNow(addr)
 	if err != nil {
-		return 0, fmt.Errorf("SPI read reg 0x%02X: %w", addr, err)
+		return 0, err
 	}
 	time.Sleep(10 * time.Millisecond) // match libsx1255 timing
+	return val, nil
+}
+
+// writeRegNow and readRegNow are writeReg and readReg without the pause
+// after the access: a register access is one 16-bit SPI transfer, done when
+// the ioctl returns. For the AGC, whose gain changes must land within a
+// packet's preamble.
+func (s *spiDevice) writeRegNow(addr, val byte) error {
+	tx := []byte{addr | 0x80, val}
+	rx := make([]byte, 2)
+	if err := s.transfer(tx, rx); err != nil {
+		return fmt.Errorf("SPI write reg 0x%02X: %w", addr, err)
+	}
+	return nil
+}
+
+func (s *spiDevice) readRegNow(addr byte) (byte, error) {
+	tx := []byte{addr & 0x7F, 0x00}
+	rx := make([]byte, 2)
+	if err := s.transfer(tx, rx); err != nil {
+		return 0, fmt.Errorf("SPI read reg 0x%02X: %w", addr, err)
+	}
 	return rx[1], nil
 }
 
@@ -300,10 +317,32 @@ func (m *SX1255) sx1255SetLNAGain(db uint8) error {
 // sx1255SetRXGains sets the LNA and PGA gains with one register write, for
 // the AGC. Both must be supported values: no nearest-match or logging here,
 // the AGC logs its own changes.
+//
+// Unlike sx1255UpdateReg it does not pause after each access, so a change
+// takes well under a millisecond instead of 30 ms: a strong station's first
+// cut has to land within the 40 ms preamble, before the LSF. It still reads
+// the register back, like sx1255UpdateReg.
 func (m *SX1255) sx1255SetRXGains(lnaDB, pgaDB uint8) error {
+	const mask = 0xFE
 	code, _ := sx1255LNACode(lnaDB)
 	step := min(pgaDB/2, 15)
-	return m.sx1255UpdateReg(regRXLNAPGASX1255, 0xFE, code<<5|step<<1)
+	reg, err := m.spi.readRegNow(regRXLNAPGASX1255)
+	if err != nil {
+		return err
+	}
+	want := (reg &^ mask) | (code<<5|step<<1)&mask
+	if err := m.spi.writeRegNow(regRXLNAPGASX1255, want); err != nil {
+		return err
+	}
+	got, err := m.spi.readRegNow(regRXLNAPGASX1255)
+	if err != nil {
+		return err
+	}
+	if (got^want)&mask != 0 {
+		return fmt.Errorf("SX1255 reg 0x%02X readback 0x%02X, wanted 0x%02X (bits 0x%02X did not take)",
+			regRXLNAPGASX1255, got, want, (got^want)&mask)
+	}
+	return nil
 }
 
 func (m *SX1255) sx1255SetPGAGain(db uint8) error {
