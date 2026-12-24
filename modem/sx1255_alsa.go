@@ -71,6 +71,13 @@ const (
 	// carrier keying up within this time of a release.
 	afcRearmSX1255 = 400 * time.Millisecond
 
+	// dcIdleSX1255 and dcCarrierSX1255 are the time constants of the DC
+	// removal without and with a carrier (see ComplexDCRemoval). Preambles
+	// last up to about 0.2 s, so in 2 s little of one is learned, and the
+	// receiver still recovers within some 10 s if the DC level steps.
+	dcIdleSX1255    = 80 * time.Millisecond
+	dcCarrierSX1255 = 2 * time.Second
+
 	// basebandDCAvgCntSX1255 is the averaging window of the software AFC, in
 	// samples at the post-decimation rate (25 kSa/s). 4000 samples = 160 ms,
 	// about four M17 frames. See newSX1255RXTuned for why this exists.
@@ -582,8 +589,8 @@ func (m *SX1255) sx1255WriteIQ(iq []complex128, what func() string) error {
 // sx1255RX is the SX1255's receive chain:
 //
 //	125 kSa/s complex IQ
-//	→ DC removal
 //	→ Polyphase decimating FIR (125k → 25k, channel filter)
+//	→ DC removal, slowed while a carrier is present
 //	→ FM demodulator with AFC (complex IQ → real instantaneous frequency)
 //	→ scale radians per sample to Hz
 //	→ Rational resampler (25k → 24k, ratio 24/25)  } the shared baseband
@@ -593,7 +600,6 @@ func (m *SX1255) sx1255WriteIQ(iq []complex128, what func() string) error {
 // a recorded capture — see sx1255_capture_test.go.
 type sx1255RX struct {
 	iq       []complex128
-	dc       *ComplexDCRemoval
 	channel  *PolyphaseDecimator
 	demod    *FMDemodAFC
 	hz       *Scaler[float64]
@@ -607,9 +613,6 @@ func newSX1255RX() *sx1255RX {
 // newSX1255RXTuned is newSX1255RX with the two empirical parameters exposed,
 // so they can be swept against a recorded capture.
 func newSX1255RXTuned(basebandDCAvgCnt int, scalingCoeff float64) *sx1255RX {
-	// DC removal (exponential moving average high-pass)
-	dc := NewComplexDCRemoval(0.9999)
-
 	// Polyphase decimating FIR: 125 kSa/s → 25 kSa/s
 	// Channel filter: 12.5 kHz bandwidth at 125 kSa/s input
 	//
@@ -629,7 +632,7 @@ func newSX1255RXTuned(basebandDCAvgCnt int, scalingCoeff float64) *sx1255RX {
 	// (radians/sample) with the carrier offset removed.
 	//
 	// A receive/transmit carrier offset lands here as a constant offset on the
-	// demodulated frequency. The complex DC removal above cannot touch it: that
+	// demodulated frequency. The complex DC removal cannot touch it: that
 	// one clears LO leakage in the IQ, whereas a frequency error is DC *after*
 	// demodulation. The SX1255 has no microcontroller and so no hardware AFC
 	// (on CC1200 and MMDVM this is a firmware feature), which left this path
@@ -648,6 +651,7 @@ func newSX1255RXTuned(basebandDCAvgCnt int, scalingCoeff float64) *sx1255RX {
 	// idle noise averaged to (see FMDemodAFC). The power averages are about
 	// 1 ms and 100 ms at 25 kSa/s. A count below 2 turns the AFC off.
 	demod := NewFMDemodAFC(basebandDCAvgCnt, 25, 2500)
+	demod.dc = NewComplexDCRemoval(dcIdleSX1255.Seconds()*sx1255DemodRate, dcCarrierSX1255.Seconds()*sx1255DemodRate)
 
 	// Radians per sample → Hz of deviation, the unit of the shared baseband
 	// receiver.
@@ -664,7 +668,7 @@ func newSX1255RXTuned(basebandDCAvgCnt int, scalingCoeff float64) *sx1255RX {
 		// sx1255DemodRate is a supported rate.
 		panic(err)
 	}
-	return &sx1255RX{dc: dc, channel: channel, demod: demod, hz: hz, baseband: baseband}
+	return &sx1255RX{channel: channel, demod: demod, hz: hz, baseband: baseband}
 }
 
 // ProcessRaw is Process for IQ as read from ALSA: stereo S32_LE, left=I,
@@ -683,5 +687,5 @@ func (rx *sx1255RX) ProcessRaw(raw []byte) []float32 {
 // Process returns the symbols for a block of IQ. They are overwritten by the
 // next call.
 func (rx *sx1255RX) Process(iq []complex128) []float32 {
-	return rx.baseband.Process(rx.hz.Process(rx.demod.Process(rx.channel.Process(rx.dc.Process(iq)))))
+	return rx.baseband.Process(rx.hz.Process(rx.demod.Process(rx.channel.Process(iq))))
 }

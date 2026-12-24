@@ -137,14 +137,67 @@ func TestSX1255ShortPreambleOffset(t *testing.T) {
 	}
 }
 
+// TestSX1255CarrierOnFrequency: a transmitter within a few Hz of the receive
+// frequency decodes cleanly. The preamble has a steady tone at the carrier
+// frequency, which is then as good as DC. The DC removal must not learn it
+// and go on subtracting it from the LSF. The 160 ms preamble is what a
+// Baofeng DM-32UV sends; it gives the DC removal longer to go wrong.
+func TestSX1255CarrierOnFrequency(t *testing.T) {
+	for _, preambles := range []int{1, 4} {
+		for _, off := range []float64{0, 1, -1, 2, -2, 5, -5, 10, -10} {
+			lsf, pk := decodeIQ(synthPacketPreamble(t, off, preambles, "OK"), newSX1255RX())
+			if len(lsf) != 1 || len(pk) != 1 {
+				t.Errorf("%d ms preamble, offset %+.0f Hz: decoded %d LSF and %d packets, want 1 and 1",
+					40*preambles, off, len(lsf), len(pk))
+				continue
+			}
+			if lsf[0] > 0.5 || pk[0] > 0.5 {
+				t.Errorf("%d ms preamble, offset %+.0f Hz: LSF BER %.2f%%, packet BER %.2f%%, want under 0.5%%",
+					40*preambles, off, lsf[0], pk[0])
+			}
+		}
+	}
+}
+
+// TestSX1255DCStep: the DC level stepping while the channel is idle raises the
+// power like a carrier arriving, but must not leave the receiver deaf. A
+// transmission weaker than the step decodes 10 s later.
+func TestSX1255DCStep(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	noise := func() complex128 { return complex(r.NormFloat64(), r.NormFloat64()) * 0.003 }
+	const step = 0.5
+	var iq []complex128
+	for range sampleRateSX1255 { // 1 s before the step
+		iq = append(iq, noise())
+	}
+	for range 10 * sampleRateSX1255 {
+		iq = append(iq, step+noise())
+	}
+	for _, s := range synthPacket(t, 300, "OK") {
+		iq = append(iq, step+s)
+	}
+	if lsf, pk := decodeIQ(iq, newSX1255RX()); len(lsf) != 1 || len(pk) != 1 {
+		t.Errorf("10 s after a DC step: decoded %d LSF and %d packets, want 1 and 1", len(lsf), len(pk))
+	}
+}
+
 // synthPacket builds IQ at 125 kSa/s: noise, then a 40 ms preamble, LSF,
 // packet frames and EOT, with the carrier offset by offHz and a DC leak.
 func synthPacket(t *testing.T, offHz float64, text string) []complex128 {
+	return synthPacketPreamble(t, offHz, 1, text)
+}
+
+// synthPacketPreamble is synthPacket with a preamble of the given number of
+// 40 ms frames.
+func synthPacketPreamble(t *testing.T, offHz float64, preambles int, text string) []complex128 {
 	p, err := m17.NewPacket("N1ADJ", "N1ADJ 8", m17.PacketTypeSMS, append([]byte(text), 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	syms := m17.AppendPreamble(nil, m17.LSFPreamble)
+	var syms []m17.Symbol
+	for range preambles {
+		syms = m17.AppendPreamble(syms, m17.LSFPreamble)
+	}
 	ls, err := generateLSFSymbols(p.LSF)
 	if err != nil {
 		t.Fatal(err)

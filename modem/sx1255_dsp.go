@@ -10,29 +10,37 @@ import (
 
 // --- Complex DC Removal ---
 
-// ComplexDCRemoval removes DC offset from a complex IQ stream using an
-// exponential moving average high-pass filter applied independently to I and Q.
+// ComplexDCRemoval removes DC offset from a complex IQ stream by subtracting
+// a running average, taken of I and Q independently.
+//
+// The average follows the signal much more slowly while a carrier is present.
+// An M17 preamble has a steady tone at the carrier frequency. From a
+// transmitter within a few Hz of the receive frequency, that tone can't be told
+// from DC: an average that learned it would go on subtracting it from the LSF
+// and data that follow, which don't have it. The real DC changes little during
+// a transmission, so what was learned before it still holds.
+//
+// The average must not stop altogether. A step in the DC level looks like a
+// carrier arriving, and if the average then stood still, the step would never be
+// removed and the carrier would never seem to go.
 type ComplexDCRemoval struct {
-	avgI  float64
-	avgQ  float64
-	alpha float64 // smoothing factor, e.g. 0.9999
-	out   []complex128
+	avg           complex128
+	idle, carrier float64 // weight of a new sample in the average
 }
 
-func NewComplexDCRemoval(alpha float64) *ComplexDCRemoval {
-	return &ComplexDCRemoval{alpha: alpha}
+// NewComplexDCRemoval returns the stage. idleN and carrierN are the averaging
+// lengths in samples without and with a carrier.
+func NewComplexDCRemoval(idleN, carrierN float64) *ComplexDCRemoval {
+	return &ComplexDCRemoval{idle: 1 / idleN, carrier: 1 / carrierN}
 }
 
-func (f *ComplexDCRemoval) Process(samples []complex128) []complex128 {
-	f.out = slices.Grow(f.out[:0], len(samples))[:len(samples)]
-	for n, sample := range samples {
-		i := real(sample)
-		q := imag(sample)
-		f.avgI = f.alpha*f.avgI + (1-f.alpha)*i
-		f.avgQ = f.alpha*f.avgQ + (1-f.alpha)*q
-		f.out[n] = complex(i-f.avgI, q-f.avgQ)
+func (f *ComplexDCRemoval) process(sample complex128, carrier bool) complex128 {
+	k := f.idle
+	if carrier {
+		k = f.carrier
 	}
-	return f.out
+	f.avg += complex(k*(real(sample)-real(f.avg)), k*(imag(sample)-imag(f.avg)))
+	return sample - f.avg
 }
 
 // --- FM Demodulator ---
@@ -90,7 +98,11 @@ func (f *FMDemodulator) Process(samples []complex128) []float64 {
 // average catches up. With a 40 ms preamble that damaged the LSF of short
 // transmissions (about 5% bit errors on one), while long overs recovered
 // after their first frames.
+//
+// It also removes the DC from the IQ first, if dc is set, because that needs
+// to know whether a carrier is present (see ComplexDCRemoval).
 type FMDemodAFC struct {
+	dc           *ComplexDCRemoval // nil leaves the DC in
 	prev         complex128
 	fast, slow   float64 // short- and long-term IQ power
 	before       float64 // long-term power just before the carrier arrived
@@ -114,7 +126,7 @@ const (
 
 // NewFMDemodAFC returns the stage. fastN and slowN are the power averaging
 // lengths in samples (about 1 ms and 100 ms suit M17); avgCnt < 2 turns the
-// AFC off.
+// AFC off, and the carrier detector with it.
 func NewFMDemodAFC(avgCnt int, fastN, slowN float64) *FMDemodAFC {
 	return &FMDemodAFC{prev: complex(1, 0), avgCnt: avgCnt, fastN: fastN, slowN: slowN}
 }
@@ -145,6 +157,9 @@ func (f *FMDemodAFC) Process(samples []complex128) []float64 {
 }
 
 func (f *FMDemodAFC) process(sample complex128) float64 {
+	if f.dc != nil {
+		sample = f.dc.process(sample, f.carrier)
+	}
 	d := cmplx.Phase(sample * cmplx.Conj(f.prev))
 	f.prev = sample
 	if f.avgCnt < 2 {

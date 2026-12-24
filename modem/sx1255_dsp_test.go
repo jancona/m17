@@ -84,7 +84,7 @@ func TestComplexDCRemoval(t *testing.T) {
 	dcQ := -50.0
 	in := make([]complex128, 0, numSamples)
 
-	dcr := NewComplexDCRemoval(0.999)
+	dcr := NewComplexDCRemoval(1000, 1000)
 
 	for i := range numSamples {
 		// DC offset + small sinusoidal signal
@@ -92,7 +92,10 @@ func TestComplexDCRemoval(t *testing.T) {
 		in = append(in, complex(dcI+sig, dcQ+sig))
 	}
 
-	outputs := dcr.Process(in)
+	outputs := make([]complex128, len(in))
+	for i, sample := range in {
+		outputs[i] = dcr.process(sample, false)
+	}
 
 	// After convergence, DC should be mostly removed
 	// Check the last 100 samples
