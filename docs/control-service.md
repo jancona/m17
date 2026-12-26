@@ -50,7 +50,7 @@ Lookup and listing read the same host files the gateway links with, so a dashboa
 
 The operations (status, reflectors, link, unlink) and their errors live in one place in the code. Two front ends call them, and each only parses its own input and formats the answer:
 
-- **MQTT commands**, following MMDVMHost: text commands on `<Name>/command`, answers on `<Name>/response`. They're off by default: `[MQTT] Commands=true` turns them on (see [Defaults](#defaults)). See [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md).
+- **MQTT commands**, following MMDVMHost: text commands on `<Name>/command`, answers on `<Name>/response`, with an optional `#<id>` at the end that the answer echoes, so concurrent senders can tell their answers apart. They're off by default: `[MQTT] Commands=true` turns them on (see [Defaults](#defaults)). See [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md).
 - **A Unix socket**: HTTP with JSON at `/run/m17-gateway/control.sock`, with `m17-gateway -ctl` for shells. It's on by default and set up in `[Control]`. See [m17-gateway-control-socket.md](m17-gateway-control-socket.md).
 
 The socket is the baseline: it gives the `m17-gateway -ctl` command line and local programs control without needing a broker, and the kernel decides who can open it. MQTT commands suit dashboards that already talk to the broker. Neither depends on the other.
