@@ -12,7 +12,7 @@ Let a local program link, relink and unlink the reflector while the gateway runs
 
 ## Not in scope
 
-- Changing anything other than the link. Frequencies, the modem and the callsign stay in the ini file and still need a restart.
+- Changing anything other than the link and its announcements. Frequencies, the modem and the callsign stay in the ini file and still need a restart.
 - Link commands from the radio (`M17-XXX C`, or `UNLINK` as a destination). They could use the same code, but they change what people can do on the air, so they're a separate proposal.
 - Writing the ini file. A link made at runtime doesn't survive a restart.
 
@@ -41,6 +41,8 @@ A request is checked at once: an unknown reflector or a bad module is refused, a
 ### Reporting
 
 A change is reported the way link changes are today: in the log, in `dashboard.log`, as MQTT `link` messages, and as spoken announcements. The reason is `remote`, which `mqtt-design.md` already reserves. A switch reports the old link as `unlinked` and the new one as `linking`, then `established`. With `AnnounceLinks` on, a new link is announced once, and an unlink is announced as "… is unlinked".
+
+Whether link changes are announced can also be changed through the socket while the gateway runs, so a dashboard can offer the switch without a restart. Turning it off also drops an announcement still waiting to be spoken. Like a link change, it isn't saved: `AnnounceLinks` decides again at startup. It's the only setting offered this way, and only on the socket: it changes what the gateway transmits, so it stays with the way in that the kernel restricts.
 
 ### Host files
 
@@ -94,4 +96,5 @@ Each is its own small pull request, and the gateway works after each one:
 6. the shared control API and MQTT subscribe;
 7. MQTT commands;
 8. the socket;
-9. `-ctl` and packaging.
+9. `-ctl` and packaging;
+10. the announcement setting on the socket.

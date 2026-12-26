@@ -30,6 +30,7 @@ m17-gateway -ctl link M17-M17 C         # waits for the channel to be clear
 m17-gateway -ctl -now link M17-XOR A    # changes at once, cutting a call off
 m17-gateway -ctl unlink
 m17-gateway -ctl wait 15s               # until the change has been made
+m17-gateway -ctl announce off           # stop announcing link changes until restart
 ```
 
 `-ctl` finds the socket from `-config` (default `./gateway.ini`) or `-socket`, and puts its options before the command. It prints the JSON answer and exits 0 when the request was accepted, 1 when it was refused or the socket can't be reached, 2 for a usage mistake.
@@ -44,6 +45,8 @@ For example `curl --unix-socket /run/m17-gateway/control.sock http://localhost/v
 | `GET /v1/reflectors[?q=text]` | reflectors | `200` |
 | `PUT /v1/link` with `{"reflector": "M17-M17", "module": "C", "when": "idle"}` | link | `202`, the accepted request. `when` is `idle` (default) or `now`; `module` may be empty. |
 | `DELETE /v1/link[?when=now]` | unlink | `202`, the accepted request |
+| `GET /v1/settings` | settings | `200`, `{"announce_links": true\|false}` |
+| `PUT /v1/settings` with `{"announce_links": false}` | settings | `200`, the settings after the change. Not saved: after a restart, `[Reflector] AnnounceLinks` decides again. |
 | `GET /v1/link?wait=15s` | wait | `200`, `{"settled": true\|false, "status": …}` once no change is waiting and the link isn't still being made, or when the wait (at most a minute) runs out. Without `wait`, at once. |
 
 The answers' JSON is described in the [control interface](m17-gateway-control.md#answers). A refusal is `{"error": {"code", "message"}}` with an HTTP status:

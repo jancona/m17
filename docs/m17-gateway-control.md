@@ -24,10 +24,12 @@ Use the socket on the gateway's own machine. Use MQTT where the controller alrea
 
 The socket also has **wait**, which answers once a change has been made (or a time runs out). Over MQTT, watch the `link` messages on `<Name>/json` instead.
 
+The socket also has **settings**, for the one setting that can change while the gateway runs: whether link changes are announced on the air (`AnnounceLinks`). It isn't offered over MQTT.
+
 ## What a change does, and doesn't
 
-- **Only the link.** Frequencies, the modem, the callsign and the rest still come from the configuration file and need a restart.
-- **Not saved.** `[Reflector]` stays the reflector the gateway links to at startup. After a restart it links there again. To make a change last, edit the file as well.
+- **Only the link, and whether it's announced.** Frequencies, the modem, the callsign and the rest still come from the configuration file and need a restart.
+- **Not saved.** A changed announcement setting lasts until the gateway restarts, when `AnnounceLinks` decides again. `[Reflector]` stays the reflector the gateway links to at startup. After a restart it links there again. To make a change last, edit the file as well.
 - **Calls aren't cut off.** With `idle` (the default), a change asked for while a local radio is transmitting, a reflector stream is being relayed, or the gateway is speaking (an echo, an announcement) waits until the channel is clear. `now` changes at once and cuts the call off.
 - **A local over stays with the reflector it started on.** After a change made during it, the rest of that over isn't sent to the new reflector; the next over is.
 - **The last request wins.** A request made while another is still waiting replaces it.

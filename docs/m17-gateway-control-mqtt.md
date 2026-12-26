@@ -43,6 +43,8 @@ One command per message, words separated by spaces, the command word in any case
 | `status` | status |
 | `reflectors [filter]` | reflectors, e.g. `reflectors M17-` |
 
+The announcement setting can only be changed through the [socket](m17-gateway-control-socket.md).
+
 ```
 mosquitto_pub -t m17-gateway/command -m 'link M17-M17 C #dash-42'
 mosquitto_sub -v -t m17-gateway/response -t m17-gateway/json
