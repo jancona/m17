@@ -426,7 +426,8 @@ type Gateway struct {
 	modem            modem.Modem
 	in               *os.File
 	out              *os.File
-	inetClient       *inet.Client
+	inetClient       atomic.Pointer[inet.Client] // the current link; nil for none (link.go)
+	linkSetMu        sync.Mutex                  // serialises link changes (link.go)
 	duplex           bool
 	done             bool
 	rep              reporter // dashboard.log and MQTT
@@ -509,40 +510,8 @@ func NewGateway(cfg config, modem modem.Modem) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	if g.Name == "" {
-		// No reflector: RF only. Nothing is sent to or received from the
-		// network; local RF works as usual, and a duplex hotspot repeats.
-		log.Printf("[INFO] No reflector configured: RF only")
-		g.report().link(linkUnlinked, reasonStartup, "", 0)
-	} else {
-		var h inet.Host
-		var ok bool
-		if g.overrideHostfile != nil {
-			h, ok = g.overrideHostfile.Hosts[g.Name]
-		}
-		if !ok && g.hostfile != nil {
-			h, ok = g.hostfile.Hosts[g.Name]
-		}
-		if !ok {
-			return nil, fmt.Errorf("reflector %s not found", g.Name)
-		}
-		g.Server = h.Server
-		g.Port = h.Port
-		log.Printf("[INFO] Linking to reflector %s module %s at %s:%d", g.Name, g.Module, g.Server, g.Port)
-		g.report().link(linkLinking, reasonStartup, g.Name, moduleByte(g.Module))
-		if err := inet.ValidateReflector(g.Name, g.Module); err != nil {
-			return nil, fmt.Errorf("error creating client: bad name/module: %v", err)
-		}
-		g.inetClient, err = inet.NewClient(g.Name, g.Server, g.Port, g.Module, cfg.callsign, g.linkEvent,
-			g.queuePacket, g.TransmitVoiceStream)
-		if err != nil {
-			return nil, fmt.Errorf("error creating client: %v", err)
-		}
-		g.inetClient.ProbeReflector = true
-		err = g.inetClient.Connect()
-		if err != nil {
-			return nil, fmt.Errorf("error connecting to %s %s:%d %s: %v", g.Name, g.Server, g.Port, g.Module, err)
-		}
+	if err := g.setLink(g.Name, g.Module, reasonStartup); err != nil {
+		return nil, err
 	}
 
 	modem.Start()
@@ -556,7 +525,7 @@ func (g *Gateway) transmitNetPacket(p m17.Packet) error {
 	lsf := *p.LSF
 	// Replace META with Extended Callsign Data
 	// Don't swap Src for Packet
-	p.LSF.SetECD(&g.encodedCallsign, g.inetClient.EncodedName)
+	p.LSF.SetECD(&g.encodedCallsign, g.reflectorAddress())
 	//	p.LSF.Src = g.encodedCallsign
 	err := g.modem.TransmitPacket(p)
 	if err != nil {
@@ -575,7 +544,7 @@ func (g *Gateway) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	// Shouldn't need the next line with modern reflectors
 	// sd.LSF.Dst = *callsignAll
 	// Replace META with Extended Callsign Data
-	sd.LSF.SetECD(&sd.LSF.Src, g.inetClient.EncodedName)
+	sd.LSF.SetECD(&sd.LSF.Src, g.reflectorAddress())
 	sd.LSF.Src = g.encodedCallsign
 	sd.LSF.CalcCRC()
 	// Local RF takes precedence, and so does the gateway's own voice. While
@@ -745,7 +714,8 @@ func (g *Gateway) receivedRFLSF(lsf m17.LSF, ber float64) error {
 		default:
 			// Decided once per stream, so that the probe finishing
 			// mid-stream cannot readdress it partway through.
-			g.rfToLegacy = g.inetClient != nil && g.inetClient.Legacy()
+			c := g.inetClient.Load()
+			g.rfToLegacy = c != nil && c.Legacy()
 			g.rfDirectLogged = false
 			g.rfHeld = false
 			g.setState(RFStreamRX)
@@ -771,8 +741,8 @@ func (g *Gateway) receivedRFStreamFrame(lsf m17.LSF, payload []byte, sid, fn uin
 	case Echo:
 		g.echoStreamRecord(sd)
 	case RFStreamRX:
-		if g.inetClient != nil {
-			err = g.inetClient.SendStream(g.streamForReflector(sd))
+		if c := g.inetClient.Load(); c != nil {
+			err = c.SendStream(g.streamForReflector(c, sd))
 		}
 		// The gateway's own voice, once started, isn't interrupted: as with
 		// reflector voice, hold the repeat back and join it once the
@@ -856,10 +826,10 @@ func (g *Gateway) receivedRFPacket(lsf m17.LSF, payload []byte, ber float64) err
 	case "/INFO", "#INFO":
 		go g.infoPacket(p)
 	default:
-		if g.inetClient != nil && g.inetClient.Legacy() {
-			log.Printf("[INFO] Not sending packet to %s: legacy reflectors don't support packet mode", g.inetClient.Name)
-		} else if g.inetClient != nil {
-			err = g.inetClient.SendPacket(p)
+		if c := g.inetClient.Load(); c != nil && c.Legacy() {
+			log.Printf("[INFO] Not sending packet to %s: legacy reflectors don't support packet mode", c.Name)
+		} else if c != nil {
+			err = c.SendPacket(p)
 		}
 		if g.duplex {
 			// Repeat whether or not the reflector send worked, as for voice.
@@ -880,20 +850,20 @@ func (g *Gateway) receivedRFPacket(lsf m17.LSF, payload []byte, ber float64) err
 // stream (to PARROT, or a callsign) is sent unchanged, though the
 // reflector will probably drop it. The LSF is copied, not changed in
 // place: in duplex, sd is repeated on RF as received.
-func (g *Gateway) streamForReflector(sd m17.StreamDatagram) m17.StreamDatagram {
+func (g *Gateway) streamForReflector(c *inet.Client, sd m17.StreamDatagram) m17.StreamDatagram {
 	if !g.rfToLegacy {
 		return sd
 	}
 	if !m17.IsBroadcast(sd.LSF.Dst) {
 		if !g.rfDirectLogged {
 			log.Printf("[INFO] Legacy reflector %s will probably drop stream %04x to %s: it forwards only broadcasts",
-				g.inetClient.Name, sd.StreamID, sd.LSF.Dst.Callsign())
+				c.Name, sd.StreamID, sd.LSF.Dst.Callsign())
 			g.rfDirectLogged = true
 		}
 		return sd
 	}
 	lsf := *sd.LSF
-	lsf.Dst = *g.inetClient.EncodedName
+	lsf.Dst = *c.EncodedName
 	lsf.CalcCRC()
 	sd.LSF = &lsf
 	return sd
@@ -927,8 +897,8 @@ func (g *Gateway) Run() {
 func (g *Gateway) Close() {
 	g.done = true
 	g.report().stopping()
-	if g.inetClient != nil {
-		g.inetClient.Close()
+	if c := g.inetClient.Load(); c != nil {
+		c.Close()
 	}
 	if g.modem != nil {
 		g.modem.Close()

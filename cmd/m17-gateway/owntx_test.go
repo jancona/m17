@@ -46,7 +46,7 @@ func (r *eventReporter) packet(source string, lsf *m17.LSF, _ *m17.Packet, _ flo
 func ownTXGateway(t *testing.T) (*Gateway, *recordingModem, *eventReporter) {
 	t.Helper()
 	g, m := testGateway(t, 10*time.Millisecond, 10*time.Millisecond)
-	g.inetClient = &inet.Client{}
+	g.inetClient.Store(&inet.Client{})
 	cs, err := m17.EncodeCallsign("N1ADJ G")
 	if err != nil {
 		t.Fatal(err)
