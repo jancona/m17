@@ -17,7 +17,7 @@ m17-gateway publishes what it's doing over MQTT, in the formats MMDVMHost and G4
 From M17-Project/MMDVMHost `master` (its `schema.json`, `MQTTConnection.cpp`, `Log.cpp`, `MMDVM-Host.cpp` and `M17Control.cpp`):
 
 - **Connection:** `[MQTT]` `Host` (127.0.0.1), `Port` (1883), `Auth` (0/1), `Username`, `Password`, `Keepalive` (60 s), `Name`. It reconnects in the background. There's no will message and no retained message.
-- **Topics:** `<Name>/json` for events and `<Name>/log` for log lines. QoS 2 (exactly once), not retained. MMDVMHost also subscribes to `<Name>/command`, `display-in` and `qso-info` for remote control; the gateway doesn't need those.
+- **Topics:** `<Name>/json` for events and `<Name>/log` for log lines. QoS 2 (exactly once), not retained. MMDVMHost also subscribes to `<Name>/command`, `display-in` and `qso-info` for remote control. The gateway is to subscribe to `<Name>/command` too, for its link commands (planned), and answers on `<Name>/response` ([m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md)); it doesn't need the other two.
 - **`<Name>/json`:** each message is one object with a single key naming its type, e.g. `{"M17": {...}}`. Every object has a `timestamp` in UTC with milliseconds: `2026-11-20T01:23:45.678Z`.
 - **`<Name>/log`:** `L: YYYY-MM-DD HH:MM:SS.mmm text` in UTC, where `L` is the level letter. `[Log] MQTTLevel` sets the lowest level sent; 0 sends nothing.
 - **Types it publishes that matter here:**
@@ -175,7 +175,7 @@ The gateway programs' `link` object, published **retained**, with `"protocol": "
 
 - `reflector` and `module` are separate fields, so a consumer doesn't have to split `M17-M17 C`. `module` is left out when there is none.
 - Publishing `unlinked` at startup with no reflector, and at shutdown, keeps the retained message true. Otherwise a gateway that's stopped, or reconfigured to RF only, would leave "established" retained on the broker indefinitely.
-- m17-gateway has no RF link or unlink commands or remote commands today, so it never sends `user`, `remote` or `timer` on a successful change. M17Gateway would. The values are in the table only so both programs share one list.
+- m17-gateway is to send `remote` for a change asked for through its planned [control interface](m17-gateway-control.md), the socket or MQTT commands. It has no RF link or unlink commands and no hang-time return, so it never sends `user` or `timer` on a successful change; M17Gateway would. Those values are in the table only so both programs share one list.
 - `rejected` and `shutdown` are additions to the gateway programs' `reason` list. M17's NACK is a definite refusal, unlike a reflector that just doesn't answer, so it's worth telling apart. `shutdown` is needed because the link is retained.
 
 ### GNSS placement

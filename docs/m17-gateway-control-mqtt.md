@@ -1,0 +1,66 @@
+# m17-gateway control: MQTT commands
+
+**Status:** planned. This describes the interface ahead of the code; see [control-service.md](control-service.md).
+
+The [control interface](m17-gateway-control.md) over MQTT, the way MMDVMHost and the G4KLX gateways take remote commands: plain-text commands on `<Name>/command`, an answer for each on `<Name>/response`. `<Name>` is `[MQTT] Name`, `m17-gateway` by default.
+
+## Turning it on and off
+
+MQTT commands are on whenever MQTT is (`[MQTT] Enable=true`; MQTT itself is off by default). To keep publishing status but take no commands, set `[MQTT] Commands=false`.
+
+| `[MQTT]` key | Default | What it does |
+|---|---|---|
+| `Commands` | `true` | Listen on `<Name>/command` while MQTT is on |
+
+The gateway subscribes again whenever it reconnects to the broker, so commands keep working after a broker restart.
+
+## Who may use it
+
+Anyone who can publish to `<Name>/command` can change the link. A broker that allows anonymous clients on localhost, the usual setup, lets every local program do that. Restrict it in the broker's ACL: let only your controller publish to `<Name>/command`, and the gateway's own login read it. For example, in Mosquitto:
+
+```
+user m17-gateway
+topic write m17-gateway/#
+topic read m17-gateway/command
+
+user dashboard
+topic read m17-gateway/#
+topic write m17-gateway/command
+```
+
+If you can't restrict the broker, set `Commands=false` and use the [Unix socket](m17-gateway-control-socket.md).
+
+## Commands
+
+One command per message, words separated by spaces, the command word in any case:
+
+| Command | Operation |
+|---|---|
+| `link <reflector> [module] [now]` | link, e.g. `link M17-M17 C`; `now` changes at once, cutting a call off |
+| `unlink [now]` | unlink |
+| `status` | status |
+| `reflectors [filter]` | reflectors, e.g. `reflectors M17-` |
+
+```
+mosquitto_pub -t m17-gateway/command -m 'link M17-M17 C'
+mosquitto_sub -v -t m17-gateway/response -t m17-gateway/json
+```
+
+The outcome of a link or unlink arrives as `link` messages on `<Name>/json`, with reason `remote`, as for any other link change ([mqtt-design.md](mqtt-design.md)).
+
+## Answers
+
+Each command gets one message on `<Name>/response`, not retained:
+
+```
+{"command": "link M17-M17 C", "ok": true, "result": {"request": {…}, "status": {…}}}
+{"command": "link M17-ZZZ C", "ok": false, "error": {"code": "unknown_reflector", "message": "M17-ZZZ isn't in the host files"}}
+```
+
+`command` is the command answered, `result` the answer as described in the [control interface](m17-gateway-control.md#answers), and `error` a refusal. An unknown command, or the wrong arguments, is `bad_request`, and its message lists the commands.
+
+## Messages that are ignored
+
+- **Retained messages.** A retained command would be acted on again every time the gateway connects, so the gateway ignores a message the broker delivers as retained, and logs a warning. Publish commands without the retain flag. MQTT clears the flag when it delivers a message to a client that is already subscribed, so a retained command published while the gateway is connected is still acted on, once.
+- **Empty messages**, which is how a retained message is cleared: no answer.
+- **Messages over 4096 bytes.**
