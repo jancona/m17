@@ -53,7 +53,7 @@ The operations (status, reflectors, link, unlink) and their errors live in one p
 - **MQTT commands**, following MMDVMHost: text commands on `<Name>/command`, answers on `<Name>/response`. They're on whenever MQTT is on, and `[MQTT] Commands=false` turns them off. See [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md).
 - **A Unix socket**: HTTP with JSON at `/run/m17-gateway/control.sock`, with `m17-gateway -ctl` for shells. It's on by default and set up in `[Control]`. See [m17-gateway-control-socket.md](m17-gateway-control-socket.md).
 
-MQTT suits dashboards that already talk to the broker. The socket suits setups where the broker lets any local client publish, because the kernel decides who can open it. Neither depends on the other, so either can be left out.
+The socket is the baseline: it gives the `m17-gateway -ctl` command line and local programs control without needing a broker, and the kernel decides who can open it. MQTT commands suit dashboards that already talk to the broker. Neither depends on the other.
 
 ## Security
 
