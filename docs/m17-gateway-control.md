@@ -9,7 +9,7 @@ There is one control interface with two ways in. Both offer the same operations,
 | Way in | Default | Access control | Reference |
 |---|---|---|---|
 | **Unix socket**: HTTP with JSON on `/run/m17-gateway/control.sock` | **On** | File permissions: root and the `m17-gateway-control` group | [m17-gateway-control-socket.md](m17-gateway-control-socket.md) |
-| **MQTT commands**: text commands on `<Name>/command`, JSON answers on `<Name>/response` | On whenever `[MQTT] Enable` is on | The broker's ACLs: whoever may publish to `<Name>/command` | [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md) |
+| **MQTT commands**: text commands on `<Name>/command`, JSON answers on `<Name>/response` | **Off**; `[MQTT] Commands=true` | The broker's ACLs: whoever may publish to `<Name>/command` | [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md) |
 
 Use the socket on the gateway's own machine. Use MQTT where the controller already talks to the broker, as MMDVMHost-style dashboards do, and the broker restricts who may publish.
 
@@ -68,4 +68,4 @@ Both ways in answer with the same JSON.
 
 ## Security
 
-Whoever can use a way in can change what the gateway links to, and so what it transmits. Neither way in authenticates the caller itself: the socket relies on file permissions, MQTT on the broker. Keep the socket's group to the people and programs that should control the gateway, and restrict publishing to `<Name>/command` on any broker others can reach, or set `[MQTT] Commands=false`.
+Whoever can use a way in can change what the gateway links to, and so what it transmits. Neither way in authenticates the caller itself: the socket relies on file permissions, MQTT on the broker. Keep the socket's group to the people and programs that should control the gateway, and restrict publishing to `<Name>/command` before turning MQTT commands on (`[MQTT] Commands=true`).

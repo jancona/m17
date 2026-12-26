@@ -6,11 +6,11 @@ The [control interface](m17-gateway-control.md) over MQTT, the way MMDVMHost and
 
 ## Turning it on and off
 
-MQTT commands are on whenever MQTT is (`[MQTT] Enable=true`; MQTT itself is off by default). To keep publishing status but take no commands, set `[MQTT] Commands=false`.
+MQTT commands are off by default, even with MQTT on. To take commands, set `[MQTT] Commands=true` as well as `[MQTT] Enable=true`, and restrict the broker first (below). This differs from MMDVMHost on purpose: an upgrade shouldn't give existing MQTT setups a way to change the link that nobody turned on ([control-service.md](control-service.md#defaults)).
 
 | `[MQTT]` key | Default | What it does |
 |---|---|---|
-| `Commands` | `true` | Listen on `<Name>/command` while MQTT is on |
+| `Commands` | `false` | Listen on `<Name>/command` while MQTT is on |
 
 The gateway subscribes again whenever it reconnects to the broker, so commands keep working after a broker restart.
 
@@ -28,7 +28,9 @@ topic read m17-gateway/#
 topic write m17-gateway/command
 ```
 
-If you can't restrict the broker, set `Commands=false` and use the [Unix socket](m17-gateway-control-socket.md).
+If you can't restrict the broker, leave `Commands` off and use the [Unix socket](m17-gateway-control-socket.md).
+
+The gateway can't tell who published a command: MQTT 3.1.1 doesn't pass the sender on to subscribers, so its log says only `from MQTT`. The broker's ACL decides who may send commands, and the broker's own log records who did.
 
 ## Commands
 

@@ -50,17 +50,25 @@ Lookup and listing read the same host files the gateway links with, so a dashboa
 
 The operations (status, reflectors, link, unlink) and their errors live in one place in the code. Two front ends call them, and each only parses its own input and formats the answer:
 
-- **MQTT commands**, following MMDVMHost: text commands on `<Name>/command`, answers on `<Name>/response`. They're on whenever MQTT is on, and `[MQTT] Commands=false` turns them off. See [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md).
+- **MQTT commands**, following MMDVMHost: text commands on `<Name>/command`, answers on `<Name>/response`. They're off by default: `[MQTT] Commands=true` turns them on (see [Defaults](#defaults)). See [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md).
 - **A Unix socket**: HTTP with JSON at `/run/m17-gateway/control.sock`, with `m17-gateway -ctl` for shells. It's on by default and set up in `[Control]`. See [m17-gateway-control-socket.md](m17-gateway-control-socket.md).
 
 The socket is the baseline: it gives the `m17-gateway -ctl` command line and local programs control without needing a broker, and the kernel decides who can open it. MQTT commands suit dashboards that already talk to the broker. Neither depends on the other.
+
+### Defaults
+
+- **The socket is on.** It opens no port, the kernel limits it to root and the `m17-gateway-control` group, and a missing directory is only a warning.
+- **MQTT commands are off** until `[MQTT] Commands=true`. MMDVMHost listens for commands whenever MQTT is on, but here the default is the other way round, for three reasons:
+  - **Upgrades.** Anyone who already runs MQTT for status would quietly gain a topic that changes what the gateway transmits. Off by default means updating the gateway never adds a way in that nobody asked for.
+  - **Brokers.** The usual hotspot broker takes anonymous clients on localhost, so every local program could publish to `<Name>/command`. Commands are only safe once the broker has an ACL, and turning them on is the moment to add one.
+  - **Cost.** Anyone who wants them adds one line. The socket already gives control without a broker, so nobody is left without a way in.
 
 ## Security
 
 Whoever can use a way in can change what the gateway transmits.
 
 - **The socket** opens no network port. Its group and mode limit it to root and the `m17-gateway-control` group, the group the package already uses for starting and stopping the service. Each request is logged with the caller's uid and pid.
-- **MQTT commands** are only as safe as the broker. The docs recommend an ACL on `<Name>/command`. Retained commands are ignored, so one left on the broker isn't replayed at every connection.
+- **MQTT commands** are off by default and only as safe as the broker. The docs give an ACL example for `<Name>/command`. The gateway can't see who published a command (MQTT 3.1.1 doesn't pass it on), so the broker's ACL decides who may send one and the broker's log records who did. Retained commands are ignored, so one left on the broker isn't replayed at every connection.
 
 ## Testing
 
