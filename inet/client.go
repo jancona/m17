@@ -401,15 +401,10 @@ func (r *Client) handle(conn *net.UDPConn) {
 		magic := string(buffer[0:4])
 		switch magic {
 		case m17.MagicACKN:
-			r.setLinkState(true, false)
+			log.Printf("[INFO] Reflector %s accepted the link (ACKN)", r.Name)
+			r.linked()
 			connGap = connRetryInterval
 			unanswered = 0
-			r.event(EventConnect)
-			r.pingTimer.Reset(pingTimeout)
-			log.Printf("[INFO] Reflector %s accepted the link (ACKN)", r.Name)
-			if r.ProbeReflector {
-				r.startProbe()
-			}
 		case m17.MagicNACK:
 			// Refused: the M17 inet spec's reasons (no such module, blocked
 			// by the GateKeeper, a mismatched interlink) are not transient,
@@ -433,6 +428,16 @@ func (r *Client) handle(conn *net.UDPConn) {
 		case m17.MagicPING:
 			r.sendPONG()
 			r.pingTimer.Reset(pingTimeout)
+			if _, connecting := r.linkState(); connecting {
+				// A reflector PINGs only clients it has added, so it took a
+				// CONN whose ACKN was lost. Resending the CONN doesn't
+				// recover everywhere: mrefd NACKs a CONN from a client it
+				// already has.
+				log.Printf("[INFO] Reflector %s is PINGing while linking: its ACKN was lost; taking the link as accepted", r.Name)
+				r.linked()
+				connGap = connRetryInterval
+				unanswered = 0
+			}
 			// case magicINFO:
 		case m17.MagicM17Stream: // M17 voice stream
 			if r.streamHandler != nil {
@@ -458,6 +463,17 @@ func (r *Client) handle(conn *net.UDPConn) {
 		}
 	}
 	r.running.Store(false)
+}
+
+// linked marks the link as made, after an ACKN or (see handle) a PING
+// while linking.
+func (r *Client) linked() {
+	r.setLinkState(true, false)
+	r.event(EventConnect)
+	r.pingTimer.Reset(pingTimeout)
+	if r.ProbeReflector {
+		r.startProbe()
+	}
 }
 
 // Legacy reports whether the reflector is a legacy one (all urfd, and mrefd
