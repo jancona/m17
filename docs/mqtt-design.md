@@ -175,7 +175,7 @@ The gateway programs' `link` object, published **retained**, with `"protocol": "
 
 - `reflector` and `module` are separate fields, so a consumer doesn't have to split `M17-M17 C`. `module` is left out when there is none.
 - Publishing `unlinked` at startup with no reflector, and at shutdown, keeps the retained message true. Otherwise a gateway that's stopped, or reconfigured to RF only, would leave "established" retained on the broker indefinitely.
-- m17-gateway is to send `remote` for a change asked for by its planned [MQTT commands](m17-gateway-control.md). It has no RF link or unlink commands (planned later, `user`) and no hang-time return, so it doesn't send `user` or `timer` on a successful change yet; M17Gateway does. Those values are in the table so both programs share one list.
+- m17-gateway is to send `remote` for a change asked for by its planned [MQTT commands](m17-gateway-control.md). It has no RF link or unlink commands and no hang-time return, so it doesn't send `user` or `timer` on a successful change; M17Gateway does. Those values are in the table so both programs share one list.
 - `rejected` and `shutdown` are additions to the gateway programs' `reason` list. M17's NACK is a definite refusal, unlike a reflector that just doesn't answer, so it's worth telling apart. `shutdown` is needed because the link is retained.
 
 ### GNSS placement
