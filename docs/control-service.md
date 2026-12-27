@@ -1,20 +1,23 @@
 # Link control for m17-gateway: design
 
-**Status:** proposal. The user-facing interface is in [m17-gateway-control.md](m17-gateway-control.md).
+**Status:** proposal. The commands are described in [m17-gateway-control.md](m17-gateway-control.md).
 
 ## Problem
 
-The gateway links to the reflector in `[Reflector]` at startup and stays there. To change or drop the link, someone edits `m17-gateway.ini` and restarts the service. A restart also closes and reopens the modem, so RF is down for a few seconds, and anyone mid-over is cut off. Dashboards (rpi-dashboard, m17-admin, FerroSpot) can watch the gateway through `dashboard.log` and MQTT, but they can't control it.
+The gateway links to the reflector in `[Reflector]` at startup and stays there. To change or drop the link, someone edits `m17-gateway.ini` and restarts the service. A restart also closes and reopens the modem, so RF is down for a few seconds, and anyone mid-over is cut off. Dashboards can watch the gateway through `dashboard.log` and MQTT, but they can't control it.
 
 ## Goal
 
-Let a local program link, relink and unlink the reflector while the gateway runs, without a restart and without touching the modem. Let it also ask what the gateway is linked to and what it could link to.
+Let the link be changed while the gateway runs, without a restart and without touching the modem:
+
+- first by MQTT commands, compatible with M17Gateway's;
+- later from the radio (`M17-XXX C` or `UNLINK` as the destination), through the same core.
 
 ## Not in scope
 
-- Changing anything other than the link and its announcements. Frequencies, the modem and the callsign stay in the ini file and still need a restart.
-- Link commands from the radio (`M17-XXX C`, or `UNLINK` as a destination). They could use the same code, but they change what people can do on the air, so they're a separate proposal.
+- Changing anything other than the link. Frequencies, the modem and the callsign stay in the ini file and still need a restart.
 - Writing the ini file. A link made at runtime doesn't survive a restart.
+- A list of reflectors, re-reading the host files, and runtime settings. These can come later if there's a need.
 
 ## How it works
 
@@ -27,50 +30,44 @@ Today `NewGateway` sets up the reflector client inline, and the client can only 
 3. swaps it in;
 4. closes the old one.
 
-Startup uses it too. The current client is held in an atomic pointer, so a frame arriving during a switch goes to one client or the other, never to a closed one. Events from a client that has been replaced are ignored. An unlink is a switch to no client: the gateway carries on RF-only, as it does today with no reflector configured.
+Startup uses it too, and so will every way of asking for a change: MQTT now, the radio later.
 
-### Waiting for a quiet channel
+The current client is held in an atomic pointer, so a frame arriving during a switch goes to one client or the other, never to a closed one. Events from a client that has been replaced are ignored. An unlink is a switch to no client: the gateway carries on RF-only, as it does today with no reflector configured.
 
-A request is checked at once: an unknown reflector or a bad module is refused, and nothing changes. An accepted request waits until the channel is quiet. That means no local RF within `RXHoldoff`, no reflector stream (one stops counting after a second without frames), and the gateway not speaking. The request then goes through.
+### Requests
 
-- A caller can ask for `now` instead, which cuts off whatever is in progress.
+A request names who asked (`remote` for MQTT, `user` for the radio later) and goes into one queue. It waits until the channel is quiet: no local RF within `RXHoldoff`, no reflector stream (one stops counting after a second without frames), and the gateway not speaking. Then it's made.
+
 - A newer request replaces one that's waiting.
-- Asking for the link the gateway already has does nothing.
-- A local over keeps going to the reflector it started on, even if the link changes partway through.
+- Asking for the link the gateway already has does nothing, unless it's currently unlinked from it.
+- A local over keeps going to the reflector it started on.
+
+A radio command arrives during the very over that asks for it, so it will be made when that over ends. That's the same rule, with nothing extra.
 
 ### Reporting
 
-A change is reported the way link changes are today: in the log, in `dashboard.log`, as MQTT `link` messages, and as spoken announcements. The reason is `remote`, which `mqtt-design.md` already reserves. A switch reports the old link as `unlinked` and the new one as `linking`, then `established`. With `AnnounceLinks` on, a new link is announced once, and an unlink is announced as "… is unlinked".
+A change is reported the way link changes are today: in the log, in `dashboard.log`, as MQTT `link` messages, and as spoken announcements. The reason is `remote` for MQTT, which `mqtt-design.md` already reserves (and `user` for the radio). A switch reports the old link as `unlinked` and the new one as `linking`, then `established`. With `AnnounceLinks` on, a new link is announced once, and an unlink is announced as "… is unlinked".
 
-Whether link changes are announced can also be changed through the socket while the gateway runs, so a dashboard can offer the switch without a restart. Turning it off also drops an announcement still waiting to be spoken. Like a link change, it isn't saved: `AnnounceLinks` decides again at startup. It's the only setting offered this way, and only on the socket: it changes what the gateway transmits, so it stays with the way in that the kernel restricts.
+### MQTT commands
 
-### Host files
+With `[MQTT] Commands=true` (off by default), the gateway listens on `<Name>/command` and answers on `<Name>/response`. It takes M17Gateway's remote commands with M17Gateway's reply formats, so one controller can drive both programs:
 
-Lookup and listing read the same host files the gateway links with, so a dashboard never offers a name the gateway would refuse. The files are re-read when they change on disk, so a reflector added to `M17Hosts.txt` can be linked to without a restart. If a file can't be read, the last good copy is kept.
+- `Reflector M17-M17 C` links;
+- `Reflector` unlinks;
+- `status` and `host` answer.
 
-### One control API, two ways in
+Retained commands are ignored, so a command left on the broker isn't replayed at every connection.
 
-The operations (status, reflectors, link, unlink) and their errors live in one place in the code. Two front ends call them, and each only parses its own input and formats the answer:
+Some cases are handled the way M17Gateway handles them, so the two programs behave the same:
 
-- **MQTT commands**, following MMDVMHost: text commands on `<Name>/command`, answers on `<Name>/response`, with an optional `#<id>` at the end that the answer echoes, so concurrent senders can tell their answers apart. They're off by default: `[MQTT] Commands=true` turns them on (see [Defaults](#defaults)). See [m17-gateway-control-mqtt.md](m17-gateway-control-mqtt.md).
-- **A Unix socket**: HTTP with JSON at `/run/m17-gateway/control.sock`, with `m17-gateway -ctl` for shells. It's on by default and set up in `[Control]`. See [m17-gateway-control-socket.md](m17-gateway-control-socket.md).
+- A reflector that isn't in the host files, or a bad module, drops the current link.
+- Commands that aren't understood get no answer.
 
-The socket is the baseline: it gives the `m17-gateway -ctl` command line and local programs control without needing a broker, and the kernel decides who can open it. MQTT commands suit dashboards that already talk to the broker. Neither depends on the other.
-
-### Defaults
-
-- **The socket is on.** It opens no port, the kernel limits it to root and the `m17-gateway-control` group, and a missing directory is only a warning.
-- **MQTT commands are off** until `[MQTT] Commands=true`. MMDVMHost listens for commands whenever MQTT is on, but here the default is the other way round, for three reasons:
-  - **Upgrades.** Anyone who already runs MQTT for status would quietly gain a topic that changes what the gateway transmits. Off by default means updating the gateway never adds a way in that nobody asked for.
-  - **Brokers.** The usual hotspot broker takes anonymous clients on localhost, so every local program could publish to `<Name>/command`. Commands are only safe once the broker has an ACL, and turning them on is the moment to add one.
-  - **Cost.** Anyone who wants them adds one line. The socket already gives control without a broker, so nobody is left without a way in.
+Anything more, such as reporting a refused link, should be agreed for both programs first.
 
 ## Security
 
-Whoever can use a way in can change what the gateway transmits.
-
-- **The socket** opens no network port. Its group and mode limit it to root and the `m17-gateway-control` group, the group the package already uses for starting and stopping the service. Each request is logged with the caller's uid and pid.
-- **MQTT commands** are off by default and only as safe as the broker. The docs give an ACL example for `<Name>/command`. The gateway can't see who published a command (MQTT 3.1.1 doesn't pass it on), so the broker's ACL decides who may send one and the broker's log records who did. Retained commands are ignored, so one left on the broker isn't replayed at every connection.
+Anyone who can publish to `<Name>/command` can change what the gateway transmits. That's why commands are off by default, and the docs recommend a broker ACL on that topic.
 
 ## Testing
 
@@ -78,10 +75,10 @@ Whoever can use a way in can change what the gateway transmits.
   - a switch mid-stream;
   - each wait condition;
   - the newest request winning;
-  - refusals and unlinking;
-  - exactly what's announced.
-- Each front end tested against the same cases, including a check that both give the same answer.
-- End to end with a real Mosquitto broker, and the socket with the real binary.
+  - unknown reflectors and unlinking;
+  - exactly what's announced;
+  - each command and reply format.
+- End to end with a real Mosquitto broker.
 - Hardware: an SX1255 HAT, switching during an over and checking that RF never drops.
 
 ## Order of changes
@@ -90,11 +87,9 @@ Each is its own small pull request, and the gateway works after each one:
 
 1. these docs;
 2. the swappable link (no behaviour change);
-3. runtime link requests;
-4. host-file reload and the reflector list;
-5. announcements;
-6. the shared control API and MQTT subscribe;
-7. MQTT commands;
-8. the socket;
-9. `-ctl` and packaging;
-10. the announcement setting on the socket.
+3. runtime link requests (the queue, waiting for a quiet channel, the reasons);
+4. announcements for a runtime switch and an unlink;
+5. MQTT subscribe in `mqttstatus`;
+6. the MQTT commands.
+
+Link commands from the radio would follow on the same core.
