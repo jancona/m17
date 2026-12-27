@@ -763,3 +763,47 @@ func TestACKNLinksWhilePinged(t *testing.T) {
 		t.Errorf("%d CONNs, want 1", n)
 	}
 }
+
+// TestClosedClientStaysClosed: a client closed while its ping-timeout retry
+// is waiting to link again sends no more CONNs. Before, the retry checked
+// closed only at the top of its loop, then slept and called Connect.
+func TestClosedClientStaysClosed(t *testing.T) {
+	oldPing, oldStep, oldWait, oldRetry := pingTimeout, pingRetryStep, pingAcknWait, connRetryInterval
+	pingTimeout, pingRetryStep, pingAcknWait, connRetryInterval = 100*time.Millisecond, 300*time.Millisecond, 100*time.Millisecond, 10*time.Second
+	t.Cleanup(func() {
+		pingTimeout, pingRetryStep, pingAcknWait, connRetryInterval = oldPing, oldStep, oldWait, oldRetry
+	})
+	// ACKN the first CONN only, and never PING: the link times out, and the
+	// relinks go unanswered
+	refl, clients := fakeReflector(t, m17.MagicACKN, "x", "x", "x", "x")
+	events := make(chan string, 64)
+	c, err := NewClient("M17-M17", "127.0.0.1", uint(refl.LocalAddr().(*net.UDPAddr).Port), "C", "N1ADJ G",
+		func(event, _ string, _ byte) { events <- event }, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	waitEvent(t, events, EventConnect)
+	waitEvent(t, events, EventDisconnect)
+	for i := 0; i < 2; i++ { // the first CONN, then the first relink
+		select {
+		case <-clients:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("CONN %d not sent", i+1)
+		}
+	}
+	// The retry now waits pingAcknWait, then pingRetryStep before the next
+	// CONN: close in the middle of that
+	time.Sleep(pingAcknWait + pingRetryStep/2)
+	c.Close()
+	select {
+	case <-clients:
+		t.Fatal("a closed client sent a CONN")
+	case <-time.After(2 * pingRetryStep):
+	}
+	if err := c.Connect(); !errors.Is(err, ErrClosed) {
+		t.Errorf("Connect on a closed client: %v, want ErrClosed", err)
+	}
+}
