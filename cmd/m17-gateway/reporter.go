@@ -28,7 +28,7 @@ type reporter interface {
 type modemInfo struct {
 	ident      string
 	protocol   int    // MMDVM protocol version; 0 for other modems
-	connection string // uart or spi; "" for the dummy modem
+	connection string // uart; "" for the SX1255 (see modemInfo) and the dummy modem
 	port       string
 	speed      int
 }
@@ -219,7 +219,8 @@ func (c config) modemInfo(mdm modem.Modem) modemInfo {
 		mi.port = c.modemCfg.Key("Port").String()
 		mi.speed = c.modemCfg.Key("Speed").MustInt(0)
 	case "sx1255":
-		mi.connection = "spi"
+		// No connection: MMDVMHost's schema has no value for SPI. The port
+		// shows it.
 		mi.port = c.modemCfg.Key("SPIDevice").MustString("/dev/spidev0.0")
 	}
 	if v, ok := mdm.(interface{ ProtocolVersion() int }); ok {
