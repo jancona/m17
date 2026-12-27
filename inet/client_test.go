@@ -588,3 +588,142 @@ func TestClientRelinksAfterPingTimeout(t *testing.T) {
 		t.Errorf("%d CONNs seen by the reflector, want at least 2", n)
 	}
 }
+
+// pingingReflector PINGs each client that sent it a CONN, every
+// pingEvery, as a reflector does once it has added the client. It
+// answers a CONN with ACKN when ackn returns true for it (numbered from
+// 1), and reports when each CONN arrived.
+func pingingReflector(t *testing.T, pingEvery time.Duration, ackn func(n int) bool) (*net.UDPConn, chan time.Time) {
+	t.Helper()
+	refl, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); refl.Close() })
+	conns := make(chan time.Time, 256)
+	clients := make(chan *net.UDPAddr, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n := 0
+		for {
+			l, from, err := refl.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if l >= 4 && string(buf[:4]) == m17.MagicCONN {
+				n++
+				conns <- time.Now()
+				if ackn(n) {
+					refl.WriteToUDP([]byte(m17.MagicACKN), from)
+				}
+				if n == 1 {
+					clients <- from // start PINGing, after any ACKN
+				}
+			}
+		}
+	}()
+	go func() {
+		var from *net.UDPAddr
+		select {
+		case from = <-clients:
+		case <-done:
+			return
+		}
+		ping := make([]byte, 10)
+		copy(ping, m17.MagicPING)
+		tick := time.NewTicker(pingEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				refl.WriteToUDP(ping, from)
+			case <-done:
+				return
+			}
+		}
+	}()
+	return refl, conns
+}
+
+func pingedClient(t *testing.T, refl *net.UDPConn) chan string {
+	t.Helper()
+	events := make(chan string, 16)
+	c, err := NewClient("M17-M17", "127.0.0.1", uint(refl.LocalAddr().(*net.UDPAddr).Port), "C", "N1ADJ G",
+		func(event, _ string, _ byte) { events <- event }, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return events
+}
+
+// TestNoAnswerWhilePinged: PINGs from a reflector whose ACKN never arrives
+// don't hold off the CONN resends or NoAnswer, which come on the usual
+// schedule (here 50+100+200 ms).
+func TestNoAnswerWhilePinged(t *testing.T) {
+	oldRetry, oldMax := connRetryInterval, maxConnRetryInterval
+	connRetryInterval, maxConnRetryInterval = 50*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { connRetryInterval, maxConnRetryInterval = oldRetry, oldMax })
+	refl, conns := pingingReflector(t, 10*time.Millisecond, func(int) bool { return false })
+	start := time.Now()
+	events := pingedClient(t, refl)
+	select {
+	case ev := <-events:
+		if ev != EventNoAnswer {
+			t.Fatalf("event %q, want NoAnswer", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("no NoAnswer while the reflector PINGs; %d CONNs sent", len(conns))
+	}
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
+		t.Errorf("NoAnswer after %v, want about 350ms", elapsed)
+	}
+	// NoAnswer comes as the third resend is due: the first CONN and two
+	// resends, a couple more if the test is slow to look. One CONN per
+	// PING would be about 35.
+	if n := len(conns); n < noAnswerTries || n > noAnswerTries+3 {
+		t.Errorf("%d CONNs at NoAnswer, want one per schedule step (%d to %d)", n, noAnswerTries, noAnswerTries+3)
+	}
+}
+
+// TestLostACKNWhilePinged: the reflector took the first CONN, its ACKN
+// was lost and it PINGs; the resent CONN gets an ACKN and links.
+func TestLostACKNWhilePinged(t *testing.T) {
+	oldRetry := connRetryInterval
+	connRetryInterval = 50 * time.Millisecond
+	t.Cleanup(func() { connRetryInterval = oldRetry })
+	refl, conns := pingingReflector(t, 10*time.Millisecond, func(n int) bool { return n >= 2 })
+	events := pingedClient(t, refl)
+	select {
+	case ev := <-events:
+		if ev != EventConnect {
+			t.Fatalf("event %q, want Connect", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("not linked after the lost ACKN; %d CONNs sent", len(conns))
+	}
+}
+
+// TestACKNLinksWhilePinged: the normal path. One CONN, ACKN, then PINGs on
+// a live link send no more CONNs.
+func TestACKNLinksWhilePinged(t *testing.T) {
+	oldRetry := connRetryInterval
+	connRetryInterval = 50 * time.Millisecond
+	t.Cleanup(func() { connRetryInterval = oldRetry })
+	refl, conns := pingingReflector(t, 5*time.Millisecond, func(int) bool { return true })
+	events := pingedClient(t, refl)
+	waitEvent(t, events, EventConnect)
+	time.Sleep(300 * time.Millisecond)
+	if n := len(conns); n != 1 {
+		t.Errorf("%d CONNs, want 1", n)
+	}
+	select {
+	case ev := <-events:
+		t.Errorf("unexpected event %q on a live link", ev)
+	default:
+	}
+}

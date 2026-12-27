@@ -330,18 +330,31 @@ func (r *Client) handle(conn *net.UDPConn) {
 	r.running.Store(true)
 	connGap := connRetryInterval // wait before resending an unanswered CONN
 	unanswered := 0              // CONNs in a row with no reply
+	// While linking, the next CONN is due connGap after the last one was
+	// sent, however much else arrives meanwhile. A reflector that took a
+	// CONN but whose ACKN was lost PINGs every 3 seconds, and a read
+	// timeout restarted by each datagram would never expire, so the CONN
+	// was never resent and NoAnswer never came.
+	var nextConn time.Time
+	wasConnecting := false
 	for {
 		connected, connecting := r.linkState()
 		if !connected && !connecting {
 			break
 		}
-		wait := 10 * time.Second
+		if connecting && !wasConnecting {
+			// A CONN was just sent (start), or a DISC asks to wait before
+			// the first one
+			nextConn = time.Now().Add(connGap)
+		}
+		wasConnecting = connecting
+		deadline := time.Now().Add(10 * time.Second)
 		if connecting {
-			wait = connGap
+			deadline = nextConn
 		}
 		// A read deadline only: SetDeadline would also expire writes, so a
 		// resent CONN, or any packet sent after a quiet spell, would fail.
-		conn.SetReadDeadline(time.Now().Add(wait))
+		conn.SetReadDeadline(deadline)
 		// Receiving a message
 		buffer := make([]byte, 1024)
 		l, _, err := conn.ReadFromUDP(buffer)
@@ -349,11 +362,15 @@ func (r *Client) handle(conn *net.UDPConn) {
 			switch {
 			case errors.Is(err, os.ErrDeadlineExceeded):
 				if _, connecting := r.linkState(); connecting {
+					if time.Now().Before(nextConn) {
+						continue
+					}
 					unanswered++
 					if unanswered == noAnswerTries {
 						r.event(EventNoAnswer)
 					}
 					connGap = min(2*connGap, maxConnRetryInterval)
+					nextConn = time.Now().Add(connGap)
 					log.Printf("[DEBUG] No answer to CONN; resending (next in %v)", connGap)
 					if err := r.sendCONN(); err != nil {
 						log.Printf("[DEBUG] Resending CONN: %v", err)
