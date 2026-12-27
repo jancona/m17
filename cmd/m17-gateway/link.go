@@ -40,6 +40,30 @@ func (g *Gateway) lookupReflector(name string) (inet.Host, bool) {
 	return inet.Host{}, false
 }
 
+// clientHandlers returns the event, packet and stream handlers for the
+// client *c. Each does nothing once *c is no longer the current client, so
+// whatever a replaced client still receives is dropped.
+func (g *Gateway) clientHandlers(c **inet.Client) (func(event, name string, module byte), func(m17.Packet) error, func(m17.StreamDatagram) error) {
+	current := func() bool { return *c != nil && g.inetClient.Load() == *c }
+	return func(event, name string, module byte) {
+			if current() {
+				g.linkEvent(event, name, module)
+			}
+		},
+		func(p m17.Packet) error {
+			if !current() {
+				return nil
+			}
+			return g.queuePacket(p)
+		},
+		func(sd m17.StreamDatagram) error {
+			if !current() {
+				return nil
+			}
+			return g.TransmitVoiceStream(sd)
+		}
+}
+
 // setLink links to reflector name, module module, replacing the current
 // link, or unlinks when name is empty. reason is reported with the change.
 // It returns an error, and changes nothing, when the name isn't in a host
@@ -68,25 +92,8 @@ func (g *Gateway) setLink(name, module, reason string) error {
 	log.Printf("[INFO] Linking to reflector %s module %s at %s:%d", name, module, h.Server, h.Port)
 	g.report().link(linkLinking, reason, name, moduleByte(module))
 	var c *inet.Client
-	current := func() bool { return g.inetClient.Load() == c }
-	c, err := inet.NewClient(name, h.Server, h.Port, module, g.callsign,
-		func(event, name string, module byte) {
-			if current() {
-				g.linkEvent(event, name, module)
-			}
-		},
-		func(p m17.Packet) error {
-			if !current() {
-				return nil
-			}
-			return g.queuePacket(p)
-		},
-		func(sd m17.StreamDatagram) error {
-			if !current() {
-				return nil
-			}
-			return g.TransmitVoiceStream(sd)
-		})
+	events, packets, streams := g.clientHandlers(&c)
+	c, err := inet.NewClient(name, h.Server, h.Port, module, g.callsign, events, packets, streams)
 	if err != nil {
 		return fmt.Errorf("error creating client: %v", err)
 	}
