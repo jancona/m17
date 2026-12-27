@@ -27,7 +27,7 @@ type Modem struct {
 	Protocol    int      `json:"protocol,omitempty"` // MMDVM protocol version
 	Description string   `json:"description,omitempty"`
 	Modes       []string `json:"modes,omitempty"`
-	Connection  string   `json:"connection,omitempty"` // uart or spi
+	Connection  string   `json:"connection,omitempty"` // uart; left out for SPI, which the schema lacks
 	Port        string   `json:"port,omitempty"`
 	Speed       int      `json:"speed,omitempty"`
 }

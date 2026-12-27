@@ -84,12 +84,13 @@ All go to `<Name>/json`, using MMDVMHost's object names and fields unless marked
 | When | Message |
 |---|---|
 | Startup, once MQTT is connected | `MMDVM` `{"message": "m17-gateway is starting"}` and `status` `{"message": "m17-gateway is starting"}` |
-| The modem opened | `Modem` `{"open": true, "description": <ident>, "modes": ["M17"], "connection": "uart" or "spi", "port": ..., "speed": ...}`, plus `"protocol": 1 or 2` for MMDVM boards |
+| The modem opened | `Modem` `{"open": true, "description": <ident>, "modes": ["M17"], "connection": "uart", "port": ..., "speed": ...}`, plus `"protocol": 1 or 2` for MMDVM boards. The SX1255 has no `connection` or `speed` |
 | Ready, idle | `MMDVM` `{"mode": "idle"}` |
 | Clean shutdown | `MMDVM` and `status` `{"message": "m17-gateway is stopping"}`, then `Modem` `{"open": false}` |
 | The modem failed or went away | `MMDVM` `{"mode": "error"}` |
 
-- `modes` and `connection: "spi"` (for the SX1255) need schema additions: MMDVMHost's `modem_mode` list lacks `M17`, and its `modem_connection` list lacks `spi`.
+- `modes` needs a schema addition: MMDVMHost's `modem_mode` list lacks `M17`.
+- MMDVMHost's `modem_connection` list has no value for SPI, so the SX1255's message leaves out `connection`, which is optional. Its `port` (`/dev/spidev0.0`) shows how it's connected.
 - The lifecycle message goes out twice, as `MMDVM` (what MMDVMHost dashboards read) and as `status` (what gateway-program dashboards read). It's a small duplication, and it means neither kind of dashboard has to know about m17-gateway.
 - **Each time MQTT (re)connects**, the gateway also republishes the current `Modem` and `MMDVM` mode messages, so a restarted broker catches up.
 
@@ -213,11 +214,10 @@ Two PRs, both opened before the gateway's MQTT support is released.
 
 1. `m17_callsign`: `minLength` 1, `maxLength` 9. Today's exact-9 rule doesn't match what MMDVMHost sends.
 2. `modem_mode`: add `M17`. The fork also leaves M17 out of the `Modem` message's `modes`, which is a small bug to fix in the same PR.
-3. `modem_connection`: add `spi`.
-4. `M17`, `M17Packet`: optional `can`, an integer 0–15.
-5. `M17Packet`: optional `ber`, a number (percent).
-6. A new `M17GNSS` object.
-7. In the PR description (not the schema): the retained `<Name>/state/<type>` topics, offered as a convention MMDVMHost could adopt.
+3. `M17`, `M17Packet`: optional `can`, an integer 0–15.
+4. `M17Packet`: optional `ber`, a number (percent).
+5. A new `M17GNSS` object.
+6. In the PR description (not the schema): the retained `<Name>/state/<type>` topics, offered as a convention MMDVMHost could adopt.
 
 **M17-Project/M17Gateway, a new `schema.json`** (the reflector side). It's modelled on YSFGateway's, so the file is ready when M17Gateway gets MQTT, and m17-gateway refers to it meanwhile:
 
