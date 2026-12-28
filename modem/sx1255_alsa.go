@@ -28,18 +28,21 @@ const (
 	captureBufferSizeSX1255 = 16384
 
 	// capturePeriodSizeSX1255 is the ALSA period size in frames, for
-	// playback.
+	// playback, and for capture without the AGC.
 	capturePeriodSizeSX1255 = 4096
 
-	// captureRXPeriodSizeSX1255 is the ALSA period size in frames for
-	// capture: 8 ms. Samples reach the gateway a period at a time, so this
-	// bounds how soon the AGC can see a strong signal arrive; see
-	// sx1255_agc.go.
-	captureRXPeriodSizeSX1255 = 1024
-
 	// captureReadFramesSX1255 is how many frames each capture read asks for:
-	// 8 ms at the SX1255's true sample rate, about one period.
-	captureReadFramesSX1255 = sampleRateSX1255 * 8 / 1000
+	// 20 ms at the SX1255's true sample rate.
+	captureReadFramesSX1255 = sampleRateSX1255 * 20 / 1000
+
+	// agcPeriodSizeSX1255 and agcReadFramesSX1255 are the capture's period
+	// and read size with the AGC on: 8 ms each. Samples reach the gateway a
+	// period at a time, so the period bounds how soon the AGC can see a
+	// strong signal arrive; see sx1255_agc.go. They are not used without the
+	// AGC because they cost CPU: a single-core Pi that repeats in duplex
+	// can't keep up with them.
+	agcPeriodSizeSX1255 = 1024
+	agcReadFramesSX1255 = sampleRateSX1255 * 8 / 1000
 
 	// rxScalingCoeffSX1255 scales the RRC matched-filter output so that symbols
 	// land on the ±1/±3 grid. It matters more than it looks: m17.SyncDistance
@@ -179,7 +182,7 @@ func recoverALSA(dev interface {
 // deviceHint is the device Path (e.g., "/dev/snd/pcmC0D1c"), the device
 // Title, or hw:CARD[,DEVICE]. If empty, the device is chosen by the rules in
 // selectALSADevice.
-func sx1255OpenCapture(deviceHint string) (*alsa.Device, error) {
+func sx1255OpenCapture(deviceHint string, periodFrames int) (*alsa.Device, error) {
 	cards, err := alsa.OpenCards()
 	if err != nil {
 		return nil, fmt.Errorf("ALSA open cards: %w", err)
@@ -223,7 +226,7 @@ func sx1255OpenCapture(deviceHint string) (*alsa.Device, error) {
 		bufSize = 0
 	}
 
-	periodSize, err := captureDevice.NegotiatePeriodSize(captureRXPeriodSizeSX1255, 2048, 4096)
+	periodSize, err := captureDevice.NegotiatePeriodSize(periodFrames, 2048, 1024, 4096)
 	if err != nil {
 		log.Printf("[DEBUG] ALSA: period size negotiation failed: %v, using default", err)
 		periodSize = 0
@@ -237,6 +240,16 @@ func sx1255OpenCapture(deviceHint string) (*alsa.Device, error) {
 
 	logALSADevice("capture", captureDevice, bufSize, periodSize)
 	return captureDevice, nil
+}
+
+// captureSizes returns the ALSA period and the read size for capture, in
+// frames: short ones with the AGC, which has to see a strong signal soon after
+// it arrives, and otherwise longer ones, which cost less CPU.
+func (m *SX1255) captureSizes() (period, read int) {
+	if m.agc != nil {
+		return agcPeriodSizeSX1255, agcReadFramesSX1255
+	}
+	return capturePeriodSizeSX1255, captureReadFramesSX1255
 }
 
 // captureLoop reads IQ samples from ALSA and queues them, as they are, for the
@@ -279,7 +292,8 @@ func (m *SX1255) captureLoop(dev pcmCapture) {
 	// audio we expect and multiply the syscall rate to match. Since the SX1255
 	// is the I2S master the true rate is sampleRateSX1255 either way, so size
 	// reads from that and ignore the driver's belief.
-	readBuf := make([]byte, captureReadFramesSX1255*bytesPerIQSX1255)
+	periodFrames, readFrames := m.captureSizes()
+	readBuf := make([]byte, readFrames*bytesPerIQSX1255)
 
 	consecutiveErrors := 0
 	backoff := captureBackoffMinSX1255
@@ -310,7 +324,7 @@ func (m *SX1255) captureLoop(dev pcmCapture) {
 				// Recovery is not getting us anywhere — the device itself may
 				// be wedged. Close and reopen it from scratch.
 				if consecutiveErrors%captureReopenAfterSX1255 == 0 {
-					newDev, oerr := sx1255OpenCapture(m.alsaCapture)
+					newDev, oerr := sx1255OpenCapture(m.alsaCapture, periodFrames)
 					if oerr != nil {
 						log.Printf("[ERROR] ALSA capture reopen failed: %v", oerr)
 					} else {
@@ -330,7 +344,7 @@ func (m *SX1255) captureLoop(dev pcmCapture) {
 		}
 		consecutiveErrors = 0
 		backoff = captureBackoffMinSX1255
-		if rate.tooFast(captureReadFramesSX1255, time.Now()) {
+		if rate.tooFast(readFrames, time.Now()) {
 			m.watch.request()
 		}
 
@@ -370,7 +384,8 @@ func (m *SX1255) captureLoop(dev pcmCapture) {
 // openALSACapture opens the ALSA capture device and starts the capture
 // goroutine.
 func (m *SX1255) openALSACapture() error {
-	dev, err := sx1255OpenCapture(m.alsaCapture)
+	periodFrames, _ := m.captureSizes()
+	dev, err := sx1255OpenCapture(m.alsaCapture, periodFrames)
 	if err != nil {
 		return err
 	}

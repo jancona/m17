@@ -58,18 +58,18 @@ func rawIQ(n int, i, q int32) []byte {
 func TestAGCMeter(t *testing.T) {
 	var mt agcMeter
 	start := time.Unix(1000, 0)
-	read := time.Duration(captureReadFramesSX1255) * time.Second / sampleRateSX1255
+	read := time.Duration(agcReadFramesSX1255) * time.Second / sampleRateSX1255
 	now := start.Add(read)
 	// Windows are whole reads: six 8 ms reads are not enough, the seventh
 	// completes the window
 	for k := 0; k < 6; k++ {
-		if _, ok := mt.add(rawIQ(captureReadFramesSX1255, 1000, -1000), now); ok {
+		if _, ok := mt.add(rawIQ(agcReadFramesSX1255, 1000, -1000), now); ok {
 			t.Fatalf("window complete after %d reads", k+1)
 		}
 		now = now.Add(read)
 	}
 	// Half scale, in Q and negative: -6 dBFS
-	l, ok := mt.add(rawIQ(captureReadFramesSX1255, 10, math.MinInt32/2), now)
+	l, ok := mt.add(rawIQ(agcReadFramesSX1255, 10, math.MinInt32/2), now)
 	if !ok {
 		t.Fatal("window not complete after 7 reads")
 	}
@@ -78,16 +78,16 @@ func TestAGCMeter(t *testing.T) {
 	}
 	// The next window starts afresh; a strong read ends it at once, and the
 	// most negative sample is full scale and must not overflow
-	mt.add(rawIQ(captureReadFramesSX1255, 0, 0), now)
-	l, ok = mt.add(rawIQ(captureReadFramesSX1255, math.MinInt32, 0), now.Add(read))
+	mt.add(rawIQ(agcReadFramesSX1255, 0, 0), now)
+	l, ok = mt.add(rawIQ(agcReadFramesSX1255, math.MinInt32, 0), now.Add(read))
 	if !ok || math.Abs(l.peakDB) > 0.001 || !l.start.Equal(now.Add(-read)) {
 		t.Errorf("full-scale read: complete %v, level %+v, want 0 dBFS from %v", ok, l, now.Add(-read))
 	}
 	// At -6 dBFS the window goes on; just above, it ends
-	if _, ok := mt.add(rawIQ(captureReadFramesSX1255, int32(agcHighPeak), 0), now); ok {
+	if _, ok := mt.add(rawIQ(agcReadFramesSX1255, int32(agcHighPeak), 0), now); ok {
 		t.Error("a read at -6 dBFS ended the window")
 	}
-	if l, ok := mt.add(rawIQ(captureReadFramesSX1255, int32(agcHighPeak)+1000, 0), now); !ok || math.Abs(l.peakDB-agcHighDBFS) > 0.01 {
+	if l, ok := mt.add(rawIQ(agcReadFramesSX1255, int32(agcHighPeak)+1000, 0), now); !ok || math.Abs(l.peakDB-agcHighDBFS) > 0.01 {
 		t.Errorf("a read just above -6 dBFS: complete %v, level %+v", ok, l)
 	}
 	if peakDBFS(0) > -150 {
@@ -283,8 +283,8 @@ func TestAGCIgnoresStaleAndHeld(t *testing.T) {
 func TestSX1255AGCHoldsDuringTX(t *testing.T) {
 	g := newSX1255AGC()
 	now := time.Now()
-	read := rawIQ(captureReadFramesSX1255, math.MaxInt32/2, 0)
-	reads := agcWindowFramesSX1255/captureReadFramesSX1255 + 1 // one window
+	read := rawIQ(agcReadFramesSX1255, math.MaxInt32/2, 0)
+	reads := agcWindowFramesSX1255/agcReadFramesSX1255 + 1 // one window
 	g.holdTX()
 	for k := 0; k < 10; k++ {
 		g.measure(read, now)
@@ -400,7 +400,7 @@ func TestSX1255AGCStop(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("run did not return after stop")
 	}
-	g.measure(rawIQ(captureReadFramesSX1255, 0, 0), time.Now()) // nor does a late capture block
+	g.measure(rawIQ(agcReadFramesSX1255, 0, 0), time.Now()) // nor does a late capture block
 }
 
 func TestSX1255AGCLogging(t *testing.T) {
@@ -552,6 +552,17 @@ func TestSX1255RXGainConfig(t *testing.T) {
 	}
 }
 
+// The short capture period and reads cost CPU that a single-core Pi doesn't
+// have to spare, so they are for the AGC only.
+func TestSX1255CaptureSizes(t *testing.T) {
+	if period, read := (&SX1255{}).captureSizes(); period != 4096 || read != 2500 {
+		t.Errorf("without the AGC: period %d, reads of %d frames, want 4096 and 2500", period, read)
+	}
+	if period, read := (&SX1255{agc: newSX1255AGC()}).captureSizes(); period != 1024 || read != 1000 {
+		t.Errorf("with the AGC: period %d, reads of %d frames, want 1024 and 1000", period, read)
+	}
+}
+
 func TestAGCDefaultRelease(t *testing.T) {
 	// On a hotspot the gain stays down between the overs of a nearby station
 	a := newAGCLoop(48, 0, agcReleaseSX1255)
@@ -650,7 +661,7 @@ func TestSX1255StrongPacket(t *testing.T) {
 			func(lsf m17.LSF, payload []byte, ber float64) error { got++; text = string(payload); return nil },
 		)
 		var syms []m17.Symbol
-		for block := range slices.Chunk(receive(tc.cutMS), captureReadFramesSX1255) {
+		for block := range slices.Chunk(receive(tc.cutMS), agcReadFramesSX1255) {
 			for _, s := range rx.Process(block) {
 				syms = append(syms, m17.Symbol(s))
 			}
