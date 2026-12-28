@@ -807,3 +807,29 @@ func TestClosedClientStaysClosed(t *testing.T) {
 		t.Errorf("Connect on a closed client: %v, want ErrClosed", err)
 	}
 }
+
+// TestConnectClosedDuringDial: a client closed while Connect is opening its
+// socket returns ErrClosed, closes the socket, and doesn't retry or send a
+// CONN.
+func TestConnectClosedDuringDial(t *testing.T) {
+	refl, clients := fakeReflector(t)
+	c, err := NewClient("M17-M17", "127.0.0.1", uint(refl.LocalAddr().(*net.UDPAddr).Port), "C", "N1ADJ G",
+		func(string, string, byte) {}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDial := dialUDP
+	t.Cleanup(func() { dialUDP = oldDial })
+	dialUDP = func(network string, laddr, raddr *net.UDPAddr) (*net.UDPConn, error) {
+		c.Close()
+		return oldDial(network, laddr, raddr)
+	}
+	if err := c.Connect(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Connect closed during dial: %v, want ErrClosed", err)
+	}
+	select {
+	case <-clients:
+		t.Fatal("a client closed during dial sent a CONN")
+	case <-time.After(300 * time.Millisecond):
+	}
+}

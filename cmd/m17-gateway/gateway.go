@@ -419,8 +419,6 @@ const (
 // so it can be used in a pipeline with other tools
 type Gateway struct {
 	Name   string
-	Server string
-	Port   uint
 	Module string
 
 	modem            modem.Modem

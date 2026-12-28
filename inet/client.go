@@ -228,7 +228,10 @@ func (r *Client) Connect() error {
 		return ErrClosed
 	}
 	r.setConnecting(true)
-	if err := r.dial(); err != nil {
+	if err := r.dial(); errors.Is(err, ErrClosed) {
+		// Closed while the socket was being opened
+		return err
+	} else if err != nil {
 		log.Printf("[INFO] Can't reach reflector %s %s:%d yet (%v); retrying", r.Name, r.Server, r.Port, err)
 		go r.redial()
 		return nil
