@@ -330,18 +330,31 @@ func (r *Client) handle(conn *net.UDPConn) {
 	r.running.Store(true)
 	connGap := connRetryInterval // wait before resending an unanswered CONN
 	unanswered := 0              // CONNs in a row with no reply
+	// While linking, the next CONN is due connGap after the last one was
+	// sent, however much else arrives meanwhile. A reflector that took a
+	// CONN but whose ACKN was lost PINGs every 3 seconds, and a read
+	// timeout restarted by each datagram would never expire, so the CONN
+	// was never resent and NoAnswer never came.
+	var nextConn time.Time
+	wasConnecting := false
 	for {
 		connected, connecting := r.linkState()
 		if !connected && !connecting {
 			break
 		}
-		wait := 10 * time.Second
+		if connecting && !wasConnecting {
+			// A CONN was just sent (start), or a DISC asks to wait before
+			// the first one
+			nextConn = time.Now().Add(connGap)
+		}
+		wasConnecting = connecting
+		deadline := time.Now().Add(10 * time.Second)
 		if connecting {
-			wait = connGap
+			deadline = nextConn
 		}
 		// A read deadline only: SetDeadline would also expire writes, so a
 		// resent CONN, or any packet sent after a quiet spell, would fail.
-		conn.SetReadDeadline(time.Now().Add(wait))
+		conn.SetReadDeadline(deadline)
 		// Receiving a message
 		buffer := make([]byte, 1024)
 		l, _, err := conn.ReadFromUDP(buffer)
@@ -349,11 +362,15 @@ func (r *Client) handle(conn *net.UDPConn) {
 			switch {
 			case errors.Is(err, os.ErrDeadlineExceeded):
 				if _, connecting := r.linkState(); connecting {
+					if time.Now().Before(nextConn) {
+						continue
+					}
 					unanswered++
 					if unanswered == noAnswerTries {
 						r.event(EventNoAnswer)
 					}
 					connGap = min(2*connGap, maxConnRetryInterval)
+					nextConn = time.Now().Add(connGap)
 					log.Printf("[DEBUG] No answer to CONN; resending (next in %v)", connGap)
 					if err := r.sendCONN(); err != nil {
 						log.Printf("[DEBUG] Resending CONN: %v", err)
@@ -384,15 +401,10 @@ func (r *Client) handle(conn *net.UDPConn) {
 		magic := string(buffer[0:4])
 		switch magic {
 		case m17.MagicACKN:
-			r.setLinkState(true, false)
+			log.Printf("[INFO] Reflector %s accepted the link (ACKN)", r.Name)
+			r.linked()
 			connGap = connRetryInterval
 			unanswered = 0
-			r.event(EventConnect)
-			r.pingTimer.Reset(pingTimeout)
-			log.Printf("[INFO] Reflector %s accepted the link (ACKN)", r.Name)
-			if r.ProbeReflector {
-				r.startProbe()
-			}
 		case m17.MagicNACK:
 			// Refused: the M17 inet spec's reasons (no such module, blocked
 			// by the GateKeeper, a mismatched interlink) are not transient,
@@ -416,6 +428,16 @@ func (r *Client) handle(conn *net.UDPConn) {
 		case m17.MagicPING:
 			r.sendPONG()
 			r.pingTimer.Reset(pingTimeout)
+			if _, connecting := r.linkState(); connecting {
+				// A reflector PINGs only clients it has added, so it took a
+				// CONN whose ACKN was lost. Resending the CONN doesn't
+				// recover everywhere: mrefd NACKs a CONN from a client it
+				// already has.
+				log.Printf("[INFO] Reflector %s is PINGing while linking: its ACKN was lost; taking the link as accepted", r.Name)
+				r.linked()
+				connGap = connRetryInterval
+				unanswered = 0
+			}
 			// case magicINFO:
 		case m17.MagicM17Stream: // M17 voice stream
 			if r.streamHandler != nil {
@@ -441,6 +463,17 @@ func (r *Client) handle(conn *net.UDPConn) {
 		}
 	}
 	r.running.Store(false)
+}
+
+// linked marks the link as made, after an ACKN or (see handle) a PING
+// while linking.
+func (r *Client) linked() {
+	r.setLinkState(true, false)
+	r.event(EventConnect)
+	r.pingTimer.Reset(pingTimeout)
+	if r.ProbeReflector {
+		r.startProbe()
+	}
 }
 
 // Legacy reports whether the reflector is a legacy one (all urfd, and mrefd
