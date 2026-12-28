@@ -75,6 +75,27 @@ func (g *Gateway) linkChanged(event, name string, module byte) {
 	g.queueAnnouncement()
 }
 
+// linkSwitched notes a change of link made while running (setLink), rather
+// than a client event. After a switch the gateway is linking, so /INFO
+// says so until the new reflector answers, and the new link's events are
+// announced even if the old link's last event was the same. After an
+// unlink it's unlinked.
+func (g *Gateway) linkSwitched(linked bool) {
+	g.linkMutex.Lock()
+	defer g.linkMutex.Unlock()
+	g.announcement = nil // anything queued was about the old link
+	if linked {
+		g.link = statusLinking
+		g.lastLinkEvent = ""
+		return
+	}
+	g.link = statusUnlinked
+	g.lastLinkEvent = eventUnlinked
+}
+
+// eventUnlinked stands for an unlink in lastLinkEvent: not a client event.
+const eventUnlinked = "Unlinked"
+
 // startAnnouncing allows announcements, once the modem is running, unless
 // they're turned off. A link made before then is announced now.
 func (g *Gateway) startAnnouncing() {

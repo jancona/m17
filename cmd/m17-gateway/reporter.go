@@ -45,6 +45,7 @@ const (
 	reasonTimer       = "timer"
 	reasonRejected    = "rejected"
 	reasonShutdown    = "shutdown"
+	reasonRemote      = "remote" // asked for while running (MQTT commands)
 )
 
 // report returns the gateway's reporter, or one that does nothing (tests
@@ -139,7 +140,7 @@ func (d dashReporter) link(action, reason, reflector string, module byte) {
 	case action == linkLinking && reason == reasonEstablished:
 		d.l.Log("Reflector", "Connect", "name", reflector, "module", string(module))
 	case action == linkRelinking, action == linkFailed && reason == reasonRejected,
-		action == linkUnlinked && reason == reasonShutdown:
+		action == linkUnlinked && (reason == reasonShutdown || reason == reasonRemote):
 		d.l.Log("Reflector", "Disconnect", "name", reflector, "module", string(module))
 	}
 }
