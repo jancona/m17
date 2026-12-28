@@ -2,6 +2,7 @@ package modem
 
 import (
 	"testing"
+	"time"
 
 	"github.com/jancona/m17"
 )
@@ -114,7 +115,7 @@ func TestStreamBasebandLICHCount(t *testing.T) {
 
 // TestMMDVMLICHCount: the MMDVM driver counts LICH_CNT the same way.
 func TestMMDVMLICHCount(t *testing.T) {
-	m := &MMDVM{sendCmds: make(chan []byte, 64)}
+	m := &MMDVM{sendCmds: make(chan []byte, 64), sleep: time.Sleep}
 	a := wrapStream(t, 0x1111, 14)
 	b := wrapStream(t, 0x2222, 8)
 	b[0].FrameNumber = 0x0123 // joined late, after a ended

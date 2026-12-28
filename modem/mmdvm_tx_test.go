@@ -177,7 +177,7 @@ func TestStartupWhileReceiving(t *testing.T) {
 // frame it transmits of a stream, whatever its frame number, and ends a
 // stream that another one takes over from with an EOT.
 func TestStreamLSF(t *testing.T) {
-	m := &MMDVM{sendCmds: make(chan []byte, 32)}
+	m := &MMDVM{sendCmds: make(chan []byte, 32), sleep: time.Sleep}
 	a, err := m17.NewLSF("@ALL", "W2JJT", m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
 	if err != nil {
 		t.Fatal(err)
