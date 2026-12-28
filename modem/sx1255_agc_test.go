@@ -590,8 +590,7 @@ func TestAGCOnlySX1255(t *testing.T) {
 // SX1255 does: at -1.0 but +0.86. A packet has one LSF, 40 ms after its
 // preamble starts, so the AGC must cut the gain before then, and what the
 // clipping leaves behind must not spoil the rest. With the IQ DC removal
-// averaging the clipped samples in, 10 ms of clipping left enough DC to lose
-// the packet on the hardware, at -30 dBFS after the cut.
+// averaging the clipped samples in, the DC they leave loses the packet.
 func TestSX1255StrongPacket(t *testing.T) {
 	p := testPacket(t)
 	bursts, err := packetBursts(*p)
@@ -636,10 +635,11 @@ func TestSX1255StrongPacket(t *testing.T) {
 		{5, dcClipSX1255, true},
 		{10, dcClipSX1255, true},
 		{20, dcClipSX1255, true},
-		{10, 0, false}, // every sample in the DC average, as before
+		{30, dcClipSX1255, true},
+		{30, 0, false}, // every sample in the DC average, as without the AGC
 	} {
 		rx := newSX1255RX()
-		rx.dc.clip = tc.dcClip
+		rx.demod.dc.clip = tc.dcClip
 		got := 0
 		var text string
 		dec := m17.NewDecoder(

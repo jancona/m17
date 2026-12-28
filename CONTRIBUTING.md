@@ -31,6 +31,17 @@ What helps a pull request along:
 - **Log at the right level.** [docs/logging.md](docs/logging.md) says what each level is for, and what not to log at DEBUG.
 - **Update the sample config and docs** when behavior or settings change.
 
+## Using AI tools
+
+AI tools are welcome here; I use them on this project too. But I have to maintain what gets merged, and AI-written code and tests can look convincing while sharing the same wrong assumption. So, for issues and pull requests alike:
+
+- **Say that you used AI, and for what.** One line is enough, such as "Claude wrote the code and tests; I reviewed them and tried it on my hotspot."
+- **Understand what you send.** Read it before you submit it, and be ready to explain why it works and answer review questions yourself. If you've found a problem but can't judge the fix, send the issue without a patch. That's just as useful.
+- **Separate what you checked from what you assumed.** Say what you saw happen, on which hardware and with which reflector software, and what the AI inferred from reading code. A test against a fake reflector or modem only shows that the code matches the fake.
+- **Submit it yourself.** Please don't let an agent open issues or pull requests, or reply to reviews, without you reading them first. Check for an existing report too, so there's one per problem.
+
+I may close AI-generated submissions that nobody seems to have checked.
+
 ## Protocol changes
 
 This repository implements the [M17 specification](https://spec.m17project.org/). Changes to framing, addressing or M17_inet should follow the spec, and the issue or PR should cite the section involved. If the spec itself is unclear or wrong, raise it with the M17 Project as well.

@@ -12,7 +12,9 @@ import (
 
 	"github.com/jancona/m17"
 	"github.com/jancona/m17/dashboard"
+	"github.com/jancona/m17/modem"
 	"github.com/jancona/m17/mqttstatus"
+	"gopkg.in/ini.v1"
 )
 
 var updateFixtures = flag.Bool("update", false, "rewrite testdata/mqtt from the reporter's output")
@@ -178,7 +180,7 @@ var schema = map[string]struct {
 }{
 	"MMDVM":     {[]string{"timestamp"}, map[string][]string{"mode": {"lockout", "idle", "error", "M17"}}},
 	"status":    {[]string{"timestamp", "message"}, nil},
-	"Modem":     {[]string{"timestamp", "open"}, map[string][]string{"connection": {"uart", "udp", "i2c", "null", "spi"}}},
+	"Modem":     {[]string{"timestamp", "open"}, map[string][]string{"connection": {"uart", "udp", "i2c", "null"}}},
 	"M17":       {[]string{"timestamp", "action"}, map[string][]string{"action": {"invalid", "rejected", "start", "late_entry", "end", "lost"}, "source": {"rf", "network"}, "traffic_type": {"audio", "audio_data", "data", "packet"}}},
 	"M17Packet": {[]string{"timestamp", "source", "src_callsign", "dst_callsign", "protocol", "length"}, map[string][]string{"source": {"rf", "network"}}},
 	"M17GNSS":   {[]string{"timestamp", "source", "src_callsign", "latitude", "longitude"}, map[string][]string{"source": {"rf", "network"}}},
@@ -295,6 +297,40 @@ func TestRepublishOnConnect(t *testing.T) {
 	}
 	if got := strings.Join(state, " "); got != "Modem MMDVM link status" {
 		t.Errorf("republished state %q", got)
+	}
+}
+
+// identModem is a modem that only knows its identity.
+type identModem struct {
+	modem.Modem
+	ident string
+}
+
+func (m identModem) Ident() string { return m.ident }
+
+// TestSX1255ModemMessage: MMDVMHost's schema has no connection value for
+// SPI, so the SX1255's Modem message leaves it out and gives the port.
+func TestSX1255ModemMessage(t *testing.T) {
+	cfg, err := ini.Load([]byte("[Modem]\nType=sx1255\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := config{modemType: "sx1255", modemCfg: cfg.Section("Modem")}
+	r, p := testReporter(t)
+	r.starting("sx1255", c.modemInfo(identModem{ident: "SX1255 HAT"}))
+	found := false
+	for _, m := range events(p) {
+		checkSchema(t, m.Payload)
+		if !strings.HasPrefix(m.Payload, `{"Modem":`) {
+			continue
+		}
+		found = true
+		if strings.Contains(m.Payload, `"connection"`) || !strings.Contains(m.Payload, `"port":"/dev/spidev0.0"`) {
+			t.Errorf("want the port and no connection: %s", m.Payload)
+		}
+	}
+	if !found {
+		t.Error("no Modem message")
 	}
 }
 

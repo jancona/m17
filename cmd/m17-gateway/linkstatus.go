@@ -35,7 +35,7 @@ func reflectorName(name string, module byte) string {
 // linkStatus returns the state of the link, statusUnlinked if no reflector
 // is configured.
 func (g *Gateway) linkStatus() linkStatus {
-	if g.inetClient == nil {
+	if g.inetClient.Load() == nil {
 		return statusUnlinked
 	}
 	g.linkMutex.Lock()
@@ -118,10 +118,11 @@ func (g *Gateway) announce() error {
 
 // infoMessage is the spoken reply to /INFO.
 func (g *Gateway) infoMessage() []string {
-	if g.inetClient == nil {
+	c := g.inetClient.Load()
+	if c == nil {
 		return []string{"welcome", "callsign", "is_unlinked"}
 	}
-	refl := reflectorName(g.inetClient.Name, g.inetClient.Module)
+	refl := reflectorName(c.Name, c.Module)
 	switch g.linkStatus() {
 	case statusLinked:
 		return []string{"welcome", "callsign", "is_linked_to", refl}
@@ -133,10 +134,11 @@ func (g *Gateway) infoMessage() []string {
 
 // infoText is the reply to an /INFO packet.
 func (g *Gateway) infoText() string {
-	if g.inetClient == nil {
+	c := g.inetClient.Load()
+	if c == nil {
 		return g.callsign + " is not linked to a reflector"
 	}
-	refl := reflectorName(g.inetClient.Name, g.inetClient.Module)
+	refl := reflectorName(c.Name, c.Module)
 	switch g.linkStatus() {
 	case statusLinked:
 		return g.callsign + " is linked to " + refl

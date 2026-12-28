@@ -17,7 +17,7 @@ m17-gateway publishes what it's doing over MQTT, in the formats MMDVMHost and G4
 From M17-Project/MMDVMHost `master` (its `schema.json`, `MQTTConnection.cpp`, `Log.cpp`, `MMDVM-Host.cpp` and `M17Control.cpp`):
 
 - **Connection:** `[MQTT]` `Host` (127.0.0.1), `Port` (1883), `Auth` (0/1), `Username`, `Password`, `Keepalive` (60 s), `Name`. It reconnects in the background. There's no will message and no retained message.
-- **Topics:** `<Name>/json` for events and `<Name>/log` for log lines. QoS 2 (exactly once), not retained. MMDVMHost also subscribes to `<Name>/command`, `display-in` and `qso-info` for remote control; the gateway doesn't need those.
+- **Topics:** `<Name>/json` for events and `<Name>/log` for log lines. QoS 2 (exactly once), not retained. MMDVMHost also subscribes to `<Name>/command`, `display-in` and `qso-info` for remote control. The gateway is to subscribe to `<Name>/command` too, for M17Gateway's link commands (planned), and answer on `<Name>/response` ([m17-gateway-control.md](m17-gateway-control.md)); it doesn't need the other two.
 - **`<Name>/json`:** each message is one object with a single key naming its type, e.g. `{"M17": {...}}`. Every object has a `timestamp` in UTC with milliseconds: `2026-11-20T01:23:45.678Z`.
 - **`<Name>/log`:** `L: YYYY-MM-DD HH:MM:SS.mmm text` in UTC, where `L` is the level letter. `[Log] MQTTLevel` sets the lowest level sent; 0 sends nothing.
 - **Types it publishes that matter here:**
@@ -84,12 +84,13 @@ All go to `<Name>/json`, using MMDVMHost's object names and fields unless marked
 | When | Message |
 |---|---|
 | Startup, once MQTT is connected | `MMDVM` `{"message": "m17-gateway is starting"}` and `status` `{"message": "m17-gateway is starting"}` |
-| The modem opened | `Modem` `{"open": true, "description": <ident>, "modes": ["M17"], "connection": "uart" or "spi", "port": ..., "speed": ...}`, plus `"protocol": 1 or 2` for MMDVM boards |
+| The modem opened | `Modem` `{"open": true, "description": <ident>, "modes": ["M17"], "connection": "uart", "port": ..., "speed": ...}`, plus `"protocol": 1 or 2` for MMDVM boards. The SX1255 has no `connection` or `speed` |
 | Ready, idle | `MMDVM` `{"mode": "idle"}` |
 | Clean shutdown | `MMDVM` and `status` `{"message": "m17-gateway is stopping"}`, then `Modem` `{"open": false}` |
 | The modem failed or went away | `MMDVM` `{"mode": "error"}` |
 
-- `modes` and `connection: "spi"` (for the SX1255) need schema additions: MMDVMHost's `modem_mode` list lacks `M17`, and its `modem_connection` list lacks `spi`.
+- `modes` needs a schema addition: MMDVMHost's `modem_mode` list lacks `M17`.
+- MMDVMHost's `modem_connection` list has no value for SPI, so the SX1255's message leaves out `connection`, which is optional. Its `port` (`/dev/spidev0.0`) shows how it's connected.
 - The lifecycle message goes out twice, as `MMDVM` (what MMDVMHost dashboards read) and as `status` (what gateway-program dashboards read). It's a small duplication, and it means neither kind of dashboard has to know about m17-gateway.
 - **Each time MQTT (re)connects**, the gateway also republishes the current `Modem` and `MMDVM` mode messages, so a restarted broker catches up.
 
@@ -175,7 +176,7 @@ The gateway programs' `link` object, published **retained**, with `"protocol": "
 
 - `reflector` and `module` are separate fields, so a consumer doesn't have to split `M17-M17 C`. `module` is left out when there is none.
 - Publishing `unlinked` at startup with no reflector, and at shutdown, keeps the retained message true. Otherwise a gateway that's stopped, or reconfigured to RF only, would leave "established" retained on the broker indefinitely.
-- m17-gateway has no RF link or unlink commands or remote commands today, so it never sends `user`, `remote` or `timer` on a successful change. M17Gateway would. The values are in the table only so both programs share one list.
+- m17-gateway is to send `remote` for a change asked for by its planned [MQTT commands](m17-gateway-control.md). It has no RF link or unlink commands and no hang-time return, so it doesn't send `user` or `timer` on a successful change; M17Gateway does. Those values are in the table so both programs share one list.
 - `rejected` and `shutdown` are additions to the gateway programs' `reason` list. M17's NACK is a definite refusal, unlike a reflector that just doesn't answer, so it's worth telling apart. `shutdown` is needed because the link is retained.
 
 ### GNSS placement
@@ -213,11 +214,10 @@ Two PRs, both opened before the gateway's MQTT support is released.
 
 1. `m17_callsign`: `minLength` 1, `maxLength` 9. Today's exact-9 rule doesn't match what MMDVMHost sends.
 2. `modem_mode`: add `M17`. The fork also leaves M17 out of the `Modem` message's `modes`, which is a small bug to fix in the same PR.
-3. `modem_connection`: add `spi`.
-4. `M17`, `M17Packet`: optional `can`, an integer 0–15.
-5. `M17Packet`: optional `ber`, a number (percent).
-6. A new `M17GNSS` object.
-7. In the PR description (not the schema): the retained `<Name>/state/<type>` topics, offered as a convention MMDVMHost could adopt.
+3. `M17`, `M17Packet`: optional `can`, an integer 0–15.
+4. `M17Packet`: optional `ber`, a number (percent).
+5. A new `M17GNSS` object.
+6. In the PR description (not the schema): the retained `<Name>/state/<type>` topics, offered as a convention MMDVMHost could adopt.
 
 **M17-Project/M17Gateway, a new `schema.json`** (the reflector side). It's modelled on YSFGateway's, so the file is ready when M17Gateway gets MQTT, and m17-gateway refers to it meanwhile:
 

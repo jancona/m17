@@ -43,6 +43,17 @@ var errNoSocket = errors.New("no connection to the reflector yet")
 // reflector before the client takes it as lost and links again.
 var pingTimeout = 30 * time.Second
 
+// After a ping timeout the client links again up to maxRetries times. Try n
+// waits n*pingRetryStep first, then pingAcknWait for the ACKN.
+var (
+	pingRetryStep = 5 * time.Second
+	pingAcknWait  = 5 * time.Second
+)
+
+// ErrClosed is returned by Connect on a client that has been closed. A
+// closed client never links again.
+var ErrClosed = errors.New("reflector client is closed")
+
 // ProbeInterval is the wait between PARROT probes, and after the last
 // one before an unanswered reflector is taken to be legacy.
 var ProbeInterval = 1500 * time.Millisecond
@@ -103,6 +114,12 @@ type Client struct {
 	running         atomic.Bool // handle is reading the socket
 	events          EventFunc
 
+	// The timing settings, copied from the package variables by NewClient,
+	// so a test that changes them doesn't race with a client still running
+	// from an earlier test.
+	connRetry, maxConnRetry, pingWait, probeEvery time.Duration
+	retryStep, acknWait                           time.Duration
+
 	// The link's state, shared by handle, Connect and the ping timer.
 	linkMu     sync.Mutex
 	connected  bool // the reflector accepted the link; guarded by linkMu
@@ -161,8 +178,14 @@ func NewClient(name string, server string, port uint, module string, callsign st
 		packetHandler:   packetHandler,
 		streamHandler:   streamHandler,
 		events:          events,
+		connRetry:       connRetryInterval,
+		maxConnRetry:    maxConnRetryInterval,
+		pingWait:        pingTimeout,
+		probeEvery:      ProbeInterval,
+		retryStep:       pingRetryStep,
+		acknWait:        pingAcknWait,
 		pingTimer: time.AfterFunc(pingTimeout, func() {
-			log.Printf("[INFO] Lost reflector %s: no PING for %v; relinking", r.Name, pingTimeout)
+			log.Printf("[INFO] Lost reflector %s: no PING for %v; relinking", r.Name, r.pingWait)
 			r.pingTimer.Stop()
 			r.setConnected(false)
 			r.stopProbe()
@@ -176,14 +199,18 @@ func NewClient(name string, server string, port uint, module string, callsign st
 				for r.running.Load() {
 					time.Sleep(100 * time.Millisecond)
 				}
-				time.Sleep(time.Duration(retryCount*5) * time.Second)
+				time.Sleep(time.Duration(retryCount) * r.retryStep)
+				// Close may have run during the waits
 				err := r.Connect()
+				if errors.Is(err, ErrClosed) {
+					return
+				}
 				if err != nil {
 					log.Printf("[INFO] Relinking to reflector %s: %v", r.Name, err)
 				}
 				retryCount++
 				// Wait for connection ACKN
-				time.Sleep(5 * time.Second)
+				time.Sleep(r.acknWait)
 				log.Printf("[DEBUG] Retry %d, connected: %v", retryCount, r.isConnected())
 			}
 			if !r.isConnected() {
@@ -205,8 +232,14 @@ func NewClient(name string, server string, port uint, module string, callsign st
 // first and doubling up to maxConnRetryInterval, so a hotspot recovers by
 // itself. Once the socket is open, an unanswered CONN is resent the same way.
 func (r *Client) Connect() error {
+	if r.closed.Load() {
+		return ErrClosed
+	}
 	r.setConnecting(true)
-	if err := r.dial(); err != nil {
+	if err := r.dial(); errors.Is(err, ErrClosed) {
+		// Closed while the socket was being opened
+		return err
+	} else if err != nil {
 		log.Printf("[INFO] Can't reach reflector %s %s:%d yet (%v); retrying", r.Name, r.Server, r.Port, err)
 		go r.redial()
 		return nil
@@ -228,20 +261,28 @@ func (r *Client) dial() error {
 	r.connMu.Lock()
 	r.conn = c
 	r.connMu.Unlock()
+	// Close sets closed before closing the socket, so a socket opened while
+	// Close ran is either closed by it or closed here
+	if r.closed.Load() {
+		c.Close()
+		return ErrClosed
+	}
 	return nil
 }
 
 // redial retries dial until it works or the client is closed, then starts
 // linking.
 func (r *Client) redial() {
-	gap := connRetryInterval
+	gap := r.connRetry
 	for {
 		time.Sleep(gap)
 		if r.closed.Load() {
 			return
 		}
-		if err := r.dial(); err != nil {
-			gap = min(2*gap, maxConnRetryInterval)
+		if err := r.dial(); errors.Is(err, ErrClosed) {
+			return
+		} else if err != nil {
+			gap = min(2*gap, r.maxConnRetry)
 			log.Printf("[DEBUG] Still can't reach reflector %s (%v); next try in %v", r.Name, err, gap)
 			continue
 		}
@@ -328,20 +369,33 @@ func (r *Client) Close() error {
 
 func (r *Client) handle(conn *net.UDPConn) {
 	r.running.Store(true)
-	connGap := connRetryInterval // wait before resending an unanswered CONN
-	unanswered := 0              // CONNs in a row with no reply
+	connGap := r.connRetry // wait before resending an unanswered CONN
+	unanswered := 0        // CONNs in a row with no reply
+	// While linking, the next CONN is due connGap after the last one was
+	// sent, however much else arrives meanwhile. A reflector that took a
+	// CONN but whose ACKN was lost PINGs every 3 seconds, and a read
+	// timeout restarted by each datagram would never expire, so the CONN
+	// was never resent and NoAnswer never came.
+	var nextConn time.Time
+	wasConnecting := false
 	for {
 		connected, connecting := r.linkState()
 		if !connected && !connecting {
 			break
 		}
-		wait := 10 * time.Second
+		if connecting && !wasConnecting {
+			// A CONN was just sent (start), or a DISC asks to wait before
+			// the first one
+			nextConn = time.Now().Add(connGap)
+		}
+		wasConnecting = connecting
+		deadline := time.Now().Add(10 * time.Second)
 		if connecting {
-			wait = connGap
+			deadline = nextConn
 		}
 		// A read deadline only: SetDeadline would also expire writes, so a
 		// resent CONN, or any packet sent after a quiet spell, would fail.
-		conn.SetReadDeadline(time.Now().Add(wait))
+		conn.SetReadDeadline(deadline)
 		// Receiving a message
 		buffer := make([]byte, 1024)
 		l, _, err := conn.ReadFromUDP(buffer)
@@ -349,11 +403,15 @@ func (r *Client) handle(conn *net.UDPConn) {
 			switch {
 			case errors.Is(err, os.ErrDeadlineExceeded):
 				if _, connecting := r.linkState(); connecting {
+					if time.Now().Before(nextConn) {
+						continue
+					}
 					unanswered++
 					if unanswered == noAnswerTries {
 						r.event(EventNoAnswer)
 					}
-					connGap = min(2*connGap, maxConnRetryInterval)
+					connGap = min(2*connGap, r.maxConnRetry)
+					nextConn = time.Now().Add(connGap)
 					log.Printf("[DEBUG] No answer to CONN; resending (next in %v)", connGap)
 					if err := r.sendCONN(); err != nil {
 						log.Printf("[DEBUG] Resending CONN: %v", err)
@@ -384,15 +442,10 @@ func (r *Client) handle(conn *net.UDPConn) {
 		magic := string(buffer[0:4])
 		switch magic {
 		case m17.MagicACKN:
-			r.setLinkState(true, false)
-			connGap = connRetryInterval
-			unanswered = 0
-			r.event(EventConnect)
-			r.pingTimer.Reset(pingTimeout)
 			log.Printf("[INFO] Reflector %s accepted the link (ACKN)", r.Name)
-			if r.ProbeReflector {
-				r.startProbe()
-			}
+			r.linked()
+			connGap = r.connRetry
+			unanswered = 0
 		case m17.MagicNACK:
 			// Refused: the M17 inet spec's reasons (no such module, blocked
 			// by the GateKeeper, a mismatched interlink) are not transient,
@@ -415,7 +468,17 @@ func (r *Client) handle(conn *net.UDPConn) {
 			r.event(EventDisconnect)
 		case m17.MagicPING:
 			r.sendPONG()
-			r.pingTimer.Reset(pingTimeout)
+			r.pingTimer.Reset(r.pingWait)
+			if _, connecting := r.linkState(); connecting {
+				// A reflector PINGs only clients it has added, so it took a
+				// CONN whose ACKN was lost. Resending the CONN doesn't
+				// recover everywhere: mrefd NACKs a CONN from a client it
+				// already has.
+				log.Printf("[INFO] Reflector %s is PINGing while linking: its ACKN was lost; taking the link as accepted", r.Name)
+				r.linked()
+				connGap = r.connRetry
+				unanswered = 0
+			}
 			// case magicINFO:
 		case m17.MagicM17Stream: // M17 voice stream
 			if r.streamHandler != nil {
@@ -441,6 +504,17 @@ func (r *Client) handle(conn *net.UDPConn) {
 		}
 	}
 	r.running.Store(false)
+}
+
+// linked marks the link as made, after an ACKN or (see handle) a PING
+// while linking.
+func (r *Client) linked() {
+	r.setLinkState(true, false)
+	r.event(EventConnect)
+	r.pingTimer.Reset(r.pingWait)
+	if r.ProbeReflector {
+		r.startProbe()
+	}
 }
 
 // Legacy reports whether the reflector is a legacy one (all urfd, and mrefd
@@ -486,7 +560,7 @@ func (r *Client) sendProbe(probe *m17.Probe) {
 		return
 	}
 	r.probeSent++
-	r.probeTimer = time.AfterFunc(ProbeInterval, func() { r.sendProbe(probe) })
+	r.probeTimer = time.AfterFunc(r.probeEvery, func() { r.sendProbe(probe) })
 	r.probeMu.Unlock()
 	if err := r.SendPacket(probe.Packet(*r.encodedCallsign)); err != nil {
 		log.Printf("[INFO] Sending PARROT probe: %v", err)

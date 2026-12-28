@@ -153,10 +153,12 @@ type MMDVM struct {
 	// end protected by mutex
 
 	// Stream being transmitted, whether it is still open (its last frame
-	// not yet sent), and its LICH_CNT. Only TransmitVoiceStream uses them.
+	// not yet sent), its LICH_CNT, and when the next frame is due. Only
+	// TransmitVoiceStream uses them.
 	txStreamID   uint16
 	txStreamOpen bool
 	txLICH       lichCounter
+	txDue        time.Time
 
 	capabilities    [2]byte
 	hwType          byte
@@ -349,6 +351,31 @@ func (m *MMDVM) setExit(exit bool) {
 	m.exit = exit
 	m.mutex.Unlock()
 }
+
+// minPayload is the shortest payload that modemReceive can use in a frame of
+// the given type. A shorter one means that the serial line corrupted it.
+func (m *MMDVM) minPayload(responseType byte) int {
+	switch responseType {
+	case mmdvmM17LinkSetup, mmdvmM17Stream, mmdvmM17Packet:
+		return 1 + m17.BytesPerFrame // a control byte, then the frame
+	case mmdvmGetStatus:
+		if m.protocolVersion == 2 {
+			return 10
+		}
+		return 3
+	case mmdvmNAK, mmdvmDebug2:
+		return 2
+	case mmdvmDebug3:
+		return 4
+	case mmdvmDebug4:
+		return 6
+	case mmdvmDebug5:
+		return 8
+	}
+	// Including mmdvmM17EOT, which the firmware sends with no payload
+	return 0
+}
+
 func (m *MMDVM) modemReceive() {
 	log.Printf("[DEBUG] modemReceive starting")
 	for !m.isExit() {
@@ -370,6 +397,8 @@ func (m *MMDVM) modemReceive() {
 			if !m.reconnect() {
 				break
 			}
+		} else if len(buf) < m.minPayload(responseType) {
+			log.Printf("[DEBUG] Dropped a modem frame too short for its type, type: %2x, buf: [% 2x]", responseType, buf)
 		} else {
 			switch responseType {
 			case mmdvmM17LinkSetup:
@@ -1046,6 +1075,13 @@ func (m *MMDVM) getResponse() (byte, []byte, error) {
 		}
 		length = int(buffer[offset])
 		offset++
+		if length == 1 || length == 2 {
+			// The length counts the start, length and type bytes, so the
+			// line was corrupted, or we started reading partway through a
+			// frame. Drop it and look for the next frame start.
+			log.Printf("[DEBUG] getResponse dropped a frame with impossible length %d", length)
+			return responseType, nil, ErrMMDVMReadTimeout
+		}
 		if length == 0 {
 			state = mmdvmSerialStateLength2
 		} else {
@@ -1182,6 +1218,12 @@ const packetEndMarginMMDVM = 2 * m17.FrameTime
 // been silent longer than this is not on the air any more.
 const streamHandoverWindowMMDVM = 500 * time.Millisecond
 
+// maxTXCatchUpMMDVM is how late a frame may be and still be made up for by
+// sending the next ones sooner. Enough for late wake-ups and ordinary
+// network jitter; after a longer gap, or between streams, the schedule
+// starts again from now.
+const maxTXCatchUpMMDVM = 4 * m17.FrameTime
+
 // waitTXDone waits until everything queued has been sent to the modem and
 // the modem reports its M17 buffer empty again, then a margin for the last
 // frame. It gives up after limit. The modem's TX-on flag is no use here: in
@@ -1220,6 +1262,20 @@ func (m *MMDVM) transmitLSF(lsf m17.LSF) error {
 	return nil
 }
 
+// waitTXTurn waits until the next frame of a voice stream is due, one frame
+// time after the one before it was due. Counting from when that one was sent
+// instead would add up every late wake-up: at 0.66 ms a frame on a Pi 3, a
+// reflector stream falls a second behind for each minute of voice, and the
+// modem gets its frames slower than it sends them.
+func (m *MMDVM) waitTXTurn() {
+	now := time.Now()
+	if now.Sub(m.txDue) > maxTXCatchUpMMDVM {
+		m.txDue = now
+	}
+	m.sleep(m.txDue.Sub(now))
+	m.txDue = m.txDue.Add(m17.FrameTime)
+}
+
 func (m *MMDVM) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	var bits []m17.Bit
 	var err error
@@ -1234,15 +1290,15 @@ func (m *MMDVM) TransmitVoiceStream(sd m17.StreamDatagram) error {
 			sd.StreamID, streamSource(sd.LSF), sd.FrameNumber&0x7fff)
 		if m.txStreamOpen && time.Since(m.lastTXData) < streamHandoverWindowMMDVM {
 			log.Printf("[DEBUG] Stream %04x takes over from %04x, sending EOT", sd.StreamID, m.txStreamID)
-			time.Sleep(time.Until(m.lastTXData.Add(m17.FrameTime)))
+			m.waitTXTurn()
 			m.writeEOT()
 		}
 		// The firmware's own preamble only comes at the start of a
 		// transmission: not after a takeover, nor while a duplex modem is in
 		// its hang time.
-		time.Sleep(time.Until(m.lastTXData.Add(m17.FrameTime)))
+		m.waitTXTurn()
 		m.writePreamble()
-		time.Sleep(time.Until(m.lastTXData.Add(m17.FrameTime)))
+		m.waitTXTurn()
 		err = m.transmitLSF(*sd.LSF)
 		if err != nil {
 			return fmt.Errorf("failed to send stream LSF: %w", err)
@@ -1255,12 +1311,12 @@ func (m *MMDVM) TransmitVoiceStream(sd m17.StreamDatagram) error {
 	if err != nil {
 		return fmt.Errorf("failed to generate stream bits: %w", err)
 	}
-	time.Sleep(time.Until(m.lastTXData.Add(m17.FrameTime)))
+	m.waitTXTurn()
 
 	m.writeBits(mmdvmM17Stream, bits)
 	if sd.LastFrame {
 		// send EOT
-		time.Sleep(time.Until(m.lastTXData.Add(m17.FrameTime)))
+		m.waitTXTurn()
 		m.writeEOT()
 	}
 	return nil
