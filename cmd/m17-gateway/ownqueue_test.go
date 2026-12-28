@@ -59,7 +59,7 @@ func airGateway(t *testing.T, duplex bool) (*Gateway, *airModem, *eventReporter)
 	g, _, r := ownTXGateway(t)
 	m := &airModem{g: g, frameTime: 10 * time.Millisecond}
 	g.modem = m
-	g.inetClient = nil
+	g.inetClient.Store(nil)
 	g.duplex = duplex
 	g.audioClips = map[string][]byte{}
 	return g, m, r

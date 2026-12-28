@@ -15,7 +15,7 @@ import (
 func TestNetVoiceWaitsForRF(t *testing.T) {
 	holdoff := 100 * time.Millisecond
 	g, m := testGateway(t, holdoff, 10*time.Millisecond)
-	g.inetClient = &inet.Client{}
+	g.inetClient.Store(&inet.Client{})
 	lsf, err := m17.NewLSF("@ALL", "W2JJT C", m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +56,7 @@ func TestNetVoiceWaitsForRF(t *testing.T) {
 // once the last hold is released.
 func TestNetVoiceWaitsForSpeaking(t *testing.T) {
 	g, m := testGateway(t, 10*time.Millisecond, 10*time.Millisecond)
-	g.inetClient = &inet.Client{}
+	g.inetClient.Store(&inet.Client{})
 	lsf, err := m17.NewLSF("@ALL", "W7GKB D", m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -107,7 +107,7 @@ func TestOwnVoiceNotInterrupted(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g, m := testGateway(t, 10*time.Millisecond, 10*time.Millisecond)
-			g.inetClient = &inet.Client{}
+			g.inetClient.Store(&inet.Client{})
 			cs, err := m17.EncodeCallsign("N1ADJ G")
 			if err != nil {
 				t.Fatal(err)
@@ -150,7 +150,7 @@ func TestOwnVoiceNotInterrupted(t *testing.T) {
 // voice waits only rfTurnaround, not the full rxHoldoff.
 func TestNetVoiceAfterRFStreamEnd(t *testing.T) {
 	g, m := testGateway(t, 5*rfTurnaround, 10*time.Millisecond)
-	g.inetClient = &inet.Client{}
+	g.inetClient.Store(&inet.Client{})
 	lsf, err := m17.NewLSF("@ALL", "PARROT", m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +212,7 @@ func TestNetVoiceAfterRFLastFrame(t *testing.T) {
 // its last.
 func TestNetVoiceStreamIDFFFF(t *testing.T) {
 	g, m := testGateway(t, 10*time.Millisecond, 10*time.Millisecond)
-	g.inetClient = &inet.Client{}
+	g.inetClient.Store(&inet.Client{})
 	lsf, err := m17.NewLSF("@ALL", "W2JJT C", m17.LSFTypeStream, m17.LSFDataTypeVoice, 0)
 	if err != nil {
 		t.Fatal(err)

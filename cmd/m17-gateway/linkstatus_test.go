@@ -25,7 +25,7 @@ func announcingGateway(t *testing.T) (*Gateway, *airModem) {
 	m.frameTime = time.Millisecond
 	g.callsign = "N1ADJ G"
 	g.announceLinks = true
-	g.inetClient = &inet.Client{Name: "M17-M17", Module: 'C'}
+	g.inetClient.Store(&inet.Client{Name: "M17-M17", Module: 'C'})
 	for name, tag := range testClips {
 		clip := make([]byte, 16)
 		clip[0] = tag
@@ -183,7 +183,7 @@ func TestInfoLinkStatus(t *testing.T) {
 // TestInfoNoReflector: with no reflector, /INFO says only that it isn't linked.
 func TestInfoNoReflector(t *testing.T) {
 	g, m := announcingGateway(t)
-	g.inetClient = nil
+	g.inetClient.Store(nil)
 	rfOver(t, g, "N1ADJ", "/INFO", 3, 0, 1)
 	waitOwnVoice(t, g)
 	if got, want := spoken(m), []string{"welcome callsign is_unlinked"}; !slices.Equal(got, want) {
