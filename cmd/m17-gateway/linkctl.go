@@ -68,7 +68,7 @@ func (g *Gateway) requestLink(name, module, reason string) error {
 	defer g.lc.mu.Unlock()
 	g.lc.init()
 	if p := g.lc.pending; p != nil {
-		log.Printf("[INFO] Link request for %q replaces one for %q, not yet made", reflectorName(name, moduleByte(module)), reflectorName(p.Name, moduleByte(p.Module)))
+		log.Printf("[INFO] Link request for %q replaces one for %q, not yet made", requestName(name, module), requestName(p.Name, p.Module))
 	}
 	g.lc.pending = &linkRequest{Name: name, Module: module, Reason: reason}
 	select {
@@ -76,6 +76,15 @@ func (g *Gateway) requestLink(name, module, reason string) error {
 	default:
 	}
 	return nil
+}
+
+// requestName names a request in the log: the reflector and module, or
+// "unlink".
+func requestName(name, module string) string {
+	if name == "" {
+		return "unlink"
+	}
+	return reflectorName(name, moduleByte(module))
 }
 
 // pendingLink reports whether a request is held.
@@ -147,7 +156,7 @@ func (g *Gateway) applyLinkRequest() {
 	}
 	g.lc.pending = nil
 	g.lc.mu.Unlock()
-	if err := g.setLink(r.Name, r.Module, r.Reason); err != nil {
-		log.Printf("[WARN] Link request for %s failed: %v", reflectorName(r.Name, moduleByte(r.Module)), err)
+	if err := g.setLink(r.Name, r.Module, r.Reason); err != nil && !errors.Is(err, errStopping) {
+		log.Printf("[WARN] Link request for %s failed: %v", requestName(r.Name, r.Module), err)
 	}
 }

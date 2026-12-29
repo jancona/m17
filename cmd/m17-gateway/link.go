@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 
@@ -64,6 +65,29 @@ func (g *Gateway) clientHandlers(c **inet.Client) (func(event, name string, modu
 		}
 }
 
+// errStopping is returned by setLink once Close has started.
+var errStopping = errors.New("the gateway is stopping")
+
+// beforeSwap, if set, is called by setLink just before it stores the new
+// client. Tests use it to run Close at that point.
+var beforeSwap func()
+
+// swapClient makes c the current client (nil to unlink) and runs report,
+// unless the gateway is stopping; it reports whether it did. Close takes
+// clientMu to set stopping and load the client, so either Close sees c and
+// closes it, or c is never stored. report runs under the lock too, so a
+// link report for c can't come after Close's report of c closing.
+func (g *Gateway) swapClient(c *inet.Client, report func()) bool {
+	g.clientMu.Lock()
+	defer g.clientMu.Unlock()
+	if g.stopping {
+		return false
+	}
+	g.inetClient.Store(c)
+	report()
+	return true
+}
+
 // checkReflector checks a reflector name and module: the module is empty
 // or one letter A-Z, and together they make a valid M17 address.
 func checkReflector(name, module string) error {
@@ -96,10 +120,16 @@ func (g *Gateway) setLink(name, module, reason string) error {
 		if old == nil {
 			return nil
 		}
-		g.inetClient.Store(nil)
-		log.Printf("[INFO] Unlinked from reflector %s (%s): RF only", reflectorName(old.Name, old.Module), reason)
-		g.report().link(linkUnlinked, reason, old.Name, old.Module)
-		g.linkSwitched(false)
+		if beforeSwap != nil {
+			beforeSwap()
+		}
+		if !g.swapClient(nil, func() {
+			log.Printf("[INFO] Unlinked from reflector %s (%s): RF only", reflectorName(old.Name, old.Module), reason)
+			g.report().link(linkUnlinked, reason, old.Name, old.Module)
+			g.linkSwitched(false)
+		}) {
+			return errStopping // Close closes old
+		}
 		old.Close() // replaced, so its Closed event is ignored
 		return nil
 	}
@@ -114,12 +144,6 @@ func (g *Gateway) setLink(name, module, reason string) error {
 		log.Printf("[INFO] Already linked or linking to reflector %s", reflectorName(name, old.Module))
 		return nil
 	}
-	if old != nil {
-		log.Printf("[INFO] Unlinking from reflector %s (%s)", reflectorName(old.Name, old.Module), reason)
-		g.report().link(linkUnlinked, reason, old.Name, old.Module)
-	}
-	log.Printf("[INFO] Linking to reflector %s module %s at %s:%d", name, module, h.Server, h.Port)
-	g.report().link(linkLinking, reason, name, moduleByte(module))
 	var c *inet.Client
 	events, packets, streams := g.clientHandlers(&c)
 	c, err := inet.NewClient(name, h.Server, h.Port, module, g.callsign, events, packets, streams)
@@ -127,14 +151,30 @@ func (g *Gateway) setLink(name, module, reason string) error {
 		return fmt.Errorf("error creating client: %v", err)
 	}
 	c.ProbeReflector = true
-	g.inetClient.Store(c)
-	if !startup {
-		g.linkSwitched(true)
+	if beforeSwap != nil {
+		beforeSwap()
+	}
+	// c isn't connected yet, so it has no socket, and if it's never stored
+	// there's nothing to close
+	if !g.swapClient(c, func() {
+		if old != nil {
+			log.Printf("[INFO] Unlinking from reflector %s (%s)", reflectorName(old.Name, old.Module), reason)
+			g.report().link(linkUnlinked, reason, old.Name, old.Module)
+		}
+		log.Printf("[INFO] Linking to reflector %s module %s at %s:%d", name, module, h.Server, h.Port)
+		g.report().link(linkLinking, reason, name, moduleByte(module))
+		if !startup {
+			g.linkSwitched(true)
+		}
+	}) {
+		return errStopping // Close closes old
 	}
 	if old != nil {
 		old.Close() // replaced, so its Closed event is ignored
 	}
-	if err := c.Connect(); err != nil {
+	if err := c.Connect(); errors.Is(err, inet.ErrClosed) {
+		return errStopping // Close ran after the swap and closed c
+	} else if err != nil {
 		return fmt.Errorf("error connecting to %s %s:%d %s: %v", name, h.Server, h.Port, module, err)
 	}
 	return nil

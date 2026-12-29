@@ -426,6 +426,8 @@ type Gateway struct {
 	out              *os.File
 	inetClient       atomic.Pointer[inet.Client] // the current link; nil for none (link.go)
 	linkSetMu        sync.Mutex                  // serialises link changes (link.go)
+	clientMu         sync.Mutex                  // guards storing inetClient against Close (link.go)
+	stopping         bool                        // set by Close; guarded by clientMu
 	lc               linkControl                 // link changes asked for while running (linkctl.go)
 	duplex           bool
 	done             bool
@@ -898,7 +900,11 @@ func (g *Gateway) Close() {
 	g.done = true
 	g.stopLinkRequests()
 	g.report().stopping()
-	if c := g.inetClient.Load(); c != nil {
+	g.clientMu.Lock()
+	g.stopping = true
+	c := g.inetClient.Load()
+	g.clientMu.Unlock()
+	if c != nil {
 		c.Close()
 	}
 	if g.modem != nil {

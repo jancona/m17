@@ -141,6 +141,20 @@ func waitLink(t *testing.T, g *Gateway, st linkStatus, refl string) {
 	}
 }
 
+// waitReport waits for the link report want. setLink stores the new
+// client before it logs and reports the change, so a test that has seen
+// the link change waits for the report before reading either.
+func waitReport(t *testing.T, r *linkReporter, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !r.has(want) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no %q report in %q", want, r.got())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 // keepRFBusy has a local radio transmitting for d.
 func keepRFBusy(g *Gateway, d time.Duration) {
 	end := time.Now().Add(d)
@@ -270,9 +284,7 @@ func TestUnlinkRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitLink(t, g, statusUnlinked, "")
-	if !r.has("unlinked remote M17-AAA C") {
-		t.Errorf("no unlink report in %q", r.got())
-	}
+	waitReport(t, r, "unlinked remote M17-AAA C")
 	if s := logs.String(); !strings.Contains(s, "Unlinked from reflector M17-AAA C (remote): RF only") || strings.Contains(s, "No reflector configured") {
 		t.Errorf("unlink logged as:\n%s", s)
 	}
@@ -360,5 +372,63 @@ func TestStopDropsRequest(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if current(g) != "M17-AAA C" || r.has("linking remote M17-BBB C") {
 		t.Errorf("after stopping: link %q, reports %q", current(g), r.got())
+	}
+}
+
+// TestCloseDuringSwitch: Close while setLink is between making the new
+// client and storing it. The new client is never stored or connected,
+// and the last link report is the old link's shutdown, not "linking".
+func TestCloseDuringSwitch(t *testing.T) {
+	g, r := requestGateway(t)
+	reached, release := make(chan struct{}), make(chan struct{})
+	beforeSwap = func() { close(reached); <-release }
+	t.Cleanup(func() { beforeSwap = nil })
+	if err := g.requestLink("M17-BBB", "D", reasonRemote); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-reached:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the request wasn't made")
+	}
+	g.Close()
+	close(release)
+	time.Sleep(300 * time.Millisecond)
+	if got := current(g); got == "M17-BBB D" {
+		t.Errorf("the new client was stored after Close")
+	}
+	if r.has("linking remote M17-BBB D") {
+		t.Errorf("the new link was reported after Close: %q", r.got())
+	}
+	got := r.got()
+	if last := got[len(got)-1]; last != "unlinked shutdown M17-AAA C" {
+		t.Errorf("last link report %q, want the old link's shutdown; all: %q", last, got)
+	}
+}
+
+// TestUnlinkRequestNamedInLog: a held unlink replaced by a link, or the
+// other way round, is logged as "unlink".
+func TestUnlinkRequestNamedInLog(t *testing.T) {
+	g, _ := requestGateway(t)
+	logs := &logBuffer{}
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	done := make(chan struct{})
+	go func() { keepRFBusy(g, 300*time.Millisecond); close(done) }()
+	time.Sleep(50 * time.Millisecond)
+	for _, req := range [][2]string{{"", ""}, {"M17-BBB", "C"}, {"", ""}} {
+		if err := g.requestLink(req[0], req[1], reasonRemote); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-done
+	s := logs.String()
+	for _, want := range []string{`for "M17-BBB C" replaces one for "unlink"`, `for "unlink" replaces one for "M17-BBB C"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("no %s in the log:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, `""`) {
+		t.Errorf("a request logged as \"\":\n%s", s)
 	}
 }
