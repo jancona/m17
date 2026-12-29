@@ -426,6 +426,7 @@ type Gateway struct {
 	out              *os.File
 	inetClient       atomic.Pointer[inet.Client] // the current link; nil for none (link.go)
 	linkSetMu        sync.Mutex                  // serialises link changes (link.go)
+	lc               linkControl                 // link changes asked for while running (linkctl.go)
 	duplex           bool
 	done             bool
 	rep              reporter // dashboard.log and MQTT
@@ -878,6 +879,7 @@ func (g *Gateway) Run() {
 	)
 	g.modem.StartDecoding(d.DecodeFrame)
 	g.startAnnouncing()
+	go g.runLinkRequests()
 	// Run until we're terminated then clean up
 	log.Print("[INFO] Gateway running")
 	// wait for a close signal then clean up
@@ -894,6 +896,7 @@ func (g *Gateway) Run() {
 
 func (g *Gateway) Close() {
 	g.done = true
+	g.stopLinkRequests()
 	g.report().stopping()
 	if c := g.inetClient.Load(); c != nil {
 		c.Close()

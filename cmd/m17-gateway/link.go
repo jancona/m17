@@ -64,30 +64,59 @@ func (g *Gateway) clientHandlers(c **inet.Client) (func(event, name string, modu
 		}
 }
 
+// checkReflector checks a reflector name and module: the module is empty
+// or one letter A-Z, and together they make a valid M17 address.
+func checkReflector(name, module string) error {
+	if len(module) > 1 || (len(module) == 1 && (module[0] < 'A' || module[0] > 'Z')) {
+		return fmt.Errorf("module must be A-Z or empty, got %q", module)
+	}
+	return inet.ValidateReflector(name, module)
+}
+
 // setLink links to reflector name, module module, replacing the current
-// link, or unlinks when name is empty. reason is reported with the change.
-// It returns an error, and changes nothing, when the name isn't in a host
-// file or the name and module aren't a valid reflector address.
+// link, or unlinks when name is empty. reason is reported with the change:
+// reasonStartup when the gateway starts, else who asked for it. It returns
+// an error, and changes nothing, when the name isn't in a host file or the
+// name and module aren't a valid reflector address. Asking for the link the
+// gateway already has, or is making, changes nothing.
 func (g *Gateway) setLink(name, module, reason string) error {
 	g.linkSetMu.Lock()
 	defer g.linkSetMu.Unlock()
+	startup := reason == reasonStartup
+	old := g.inetClient.Load()
 	if name == "" {
-		old := g.inetClient.Swap(nil)
-		// No reflector: RF only. Nothing is sent to or received from the
-		// network; local RF works as usual, and a duplex hotspot repeats.
-		log.Printf("[INFO] No reflector configured: RF only")
-		g.report().link(linkUnlinked, reason, "", 0)
-		if old != nil {
-			old.Close()
+		if startup {
+			// No reflector: RF only. Nothing is sent to or received from
+			// the network; local RF works as usual, and a duplex hotspot
+			// repeats.
+			log.Printf("[INFO] No reflector configured: RF only")
+			g.report().link(linkUnlinked, reason, "", 0)
+			return nil
 		}
+		if old == nil {
+			return nil
+		}
+		g.inetClient.Store(nil)
+		log.Printf("[INFO] Unlinked from reflector %s (%s): RF only", reflectorName(old.Name, old.Module), reason)
+		g.report().link(linkUnlinked, reason, old.Name, old.Module)
+		g.linkSwitched(false)
+		old.Close() // replaced, so its Closed event is ignored
 		return nil
 	}
 	h, ok := g.lookupReflector(name)
 	if !ok {
 		return fmt.Errorf("reflector %s not found", name)
 	}
-	if err := inet.ValidateReflector(name, module); err != nil {
+	if err := checkReflector(name, module); err != nil {
 		return fmt.Errorf("error creating client: bad name/module: %v", err)
+	}
+	if old != nil && old.Name == name && old.Module == moduleByte(module) && g.linkStatus() != statusUnlinked {
+		log.Printf("[INFO] Already linked or linking to reflector %s", reflectorName(name, old.Module))
+		return nil
+	}
+	if old != nil {
+		log.Printf("[INFO] Unlinking from reflector %s (%s)", reflectorName(old.Name, old.Module), reason)
+		g.report().link(linkUnlinked, reason, old.Name, old.Module)
 	}
 	log.Printf("[INFO] Linking to reflector %s module %s at %s:%d", name, module, h.Server, h.Port)
 	g.report().link(linkLinking, reason, name, moduleByte(module))
@@ -98,7 +127,10 @@ func (g *Gateway) setLink(name, module, reason string) error {
 		return fmt.Errorf("error creating client: %v", err)
 	}
 	c.ProbeReflector = true
-	old := g.inetClient.Swap(c)
+	g.inetClient.Store(c)
+	if !startup {
+		g.linkSwitched(true)
+	}
 	if old != nil {
 		old.Close() // replaced, so its Closed event is ignored
 	}
