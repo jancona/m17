@@ -107,6 +107,10 @@ const expectedVersionSX1255 = 0x11
 type sx1255Regs interface {
 	writeReg(addr, val byte) error
 	readReg(addr byte) (byte, error)
+	// writeRegNow and readRegNow skip the pause after the access; see
+	// spiDevice.writeRegNow.
+	writeRegNow(addr, val byte) error
+	readRegNow(addr byte) (byte, error)
 	close() error
 }
 
@@ -433,6 +437,9 @@ func (m *SX1255) sx1255WaitPLLLock(tx bool, timeout time.Duration) bool {
 func (m *SX1255) StartDecoding(sink func(typ uint16, softBits []m17.SoftBit)) {
 	m.frameSink = sink
 	rx, search := newSX1255RX(), newSymbolSearch(sink, basebandSPS)
+	if m.agc != nil {
+		rx.demod.dc.clip = dcClipSX1255
+	}
 	var seen uint32
 	go m.rxSamples.run(func(raw []byte) {
 		// The AGC raised the gain: the noise steps up, which the AFC must

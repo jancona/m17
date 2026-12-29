@@ -23,9 +23,16 @@ import (
 // The average must not stop altogether. A step in the DC level looks like a
 // carrier arriving, and if the average then stood still, the step would never be
 // removed and the carrier would never seem to go.
+//
+// With clip set, samples of that magnitude or more are left out of the average.
+// An overloaded SX1255 compresses and clips unevenly, at -1.0 but about +0.86,
+// so an overloaded stretch has a large DC of its own. Averaged in, even slowly,
+// it outlasts the overload: after the AGC's first cut, 48 dB, 10 ms of it can
+// be enough to lose a packet's LSF.
 type ComplexDCRemoval struct {
 	avg           complex128
 	idle, carrier float64 // weight of a new sample in the average
+	clip          float64 // 0: average every sample
 }
 
 // NewComplexDCRemoval returns the stage. idleN and carrierN are the averaging
@@ -39,7 +46,9 @@ func (f *ComplexDCRemoval) process(sample complex128, carrier bool) complex128 {
 	if carrier {
 		k = f.carrier
 	}
-	f.avg += complex(k*(real(sample)-real(f.avg)), k*(imag(sample)-imag(f.avg)))
+	if f.clip == 0 || real(sample)*real(sample)+imag(sample)*imag(sample) < f.clip*f.clip {
+		f.avg += complex(k*(real(sample)-real(f.avg)), k*(imag(sample)-imag(f.avg)))
+	}
 	return sample - f.avg
 }
 

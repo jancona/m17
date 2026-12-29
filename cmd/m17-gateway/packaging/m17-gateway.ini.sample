@@ -114,8 +114,11 @@ Protocol=uart
 ; 24 dB suits a typical hotspot: a handheld at 1 W a few metres away has been
 ; measured to overload at 36 dB and above, while a weaker or more distant signal
 ; needs more than 0 dB to be heard at all. Tune by watching the BER figures.
+;
+; With AGC = true the default is 48, and this is the most LNA gain the AGC uses.
 ;LNAGain = 24
-; RX PGA gain (0-30 dB in 2 dB steps).
+; RX PGA gain (0-30 dB in 2 dB steps). With AGC = true the default is 24, and
+; this is the most PGA gain the AGC uses.
 ;PGAGain = 0
 ; Receive AGC: when true, the gateway sets LNA and PGA gain itself from the
 ; received signal level, backing off when a strong signal comes near
@@ -123,9 +126,16 @@ Protocol=uart
 ; (the PGA taken as at least 24 dB); left unset they default to the most
 ; sensitive, 48 and 24. Gain changes are logged at DEBUG, with a summary at
 ; INFO.
+;
+; A hotspot doesn't normally need it: the fixed gains above suit one. It is for
+; a receiver that has to hear both weak and strong stations. It uses more CPU,
+; and a single-core Pi (Zero, Zero W) can't keep up with it while repeating in
+; duplex: the repeated audio breaks up.
 ;AGC = false
 ; Seconds the received level must stay low before the AGC gives gain back. Long
-; enough that the gain stays down between the overs of a nearby station.
+; enough that the gain stays down between the overs of a nearby station. At
+; least 1. Where different stations take turns, as on a repeater, a shorter time
+; gets the gain back sooner for a weak station after a strong one.
 ;AGCRelease = 10
 ; TX DAC gain (0, -3, -6, or -9 dB), where 0 is full scale.
 ; NOTE: releases before this one had this setting inverted, so a configured 0

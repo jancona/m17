@@ -43,7 +43,9 @@ func (f *fakeSX1255Regs) readReg(addr byte) (byte, error) {
 	return f.regs[addr], nil
 }
 
-func (f *fakeSX1255Regs) close() error { return nil }
+func (f *fakeSX1255Regs) writeRegNow(addr, val byte) error   { return f.writeReg(addr, val) }
+func (f *fakeSX1255Regs) readRegNow(addr byte) (byte, error) { return f.readReg(addr) }
+func (f *fakeSX1255Regs) close() error                       { return nil }
 
 // fakePlayback records what is done to the playback device. A write is
 // recorded as its length in samples.
