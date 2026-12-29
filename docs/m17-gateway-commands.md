@@ -15,7 +15,8 @@ The gateway also speaks, without being asked, when its link to the reflector cha
 
 | When | What it says |
 |---|---|
-| The link is made, at startup or after it was lost | The gateway's callsign, "is linked to", and the reflector and module |
+| The link is made: at startup, after it was lost, or after the reflector was changed while running | The gateway's callsign, "is linked to", and the reflector and module |
+| The link is dropped while running, leaving the gateway RF only | The gateway's callsign and "is unlinked" |
 | The link is lost | The gateway's callsign, "was disconnected from", and the reflector and module |
 | The reflector doesn't answer: after about 35 seconds at startup or once the reflector has disconnected the gateway, or several minutes if the link went silent | The gateway's callsign, "is linking to", and the reflector and module: it's still trying |
 | The reflector refuses the link | "The link request was refused by", and the reflector and module: the gateway doesn't try again |
