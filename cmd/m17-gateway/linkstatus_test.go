@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,7 +18,7 @@ import (
 // for each.
 var testClips = map[string]byte{
 	"welcome": 0x10, "callsign": 0x11, "is_linked_to": 0x12, "is_linking_to": 0x13, "is_unlinked": 0x14,
-	"link_refused_by": 0x15, "was_disconnected_from": 0x16, "m17-m17 c": 0x17,
+	"link_refused_by": 0x15, "was_disconnected_from": 0x16, "m17-m17 c": 0x17, "m17-m17 d": 0x18,
 }
 
 // announcingGateway is a simplex gateway configured for M17-M17 C, whose
@@ -202,8 +206,93 @@ func TestAnnouncementClipsExist(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name := range testClips {
-		if name != "m17-m17 c" && len(g.audioClips[name]) == 0 {
+		if !strings.HasPrefix(name, "m17-m17 ") && len(g.audioClips[name]) == 0 { // reflector names are spelled out
 			t.Errorf("no clip %q", name)
 		}
+	}
+}
+
+// switchingGateway is an announcing gateway whose host file has M17-M17 at
+// a fake reflector that ACKNs, linked to M17-M17 C at startup.
+func switchingGateway(t *testing.T, announce bool) (*Gateway, *airModem) {
+	t.Helper()
+	g, m := announcingGateway(t)
+	g.announceLinks = announce
+	refl := newFakeReflector(t, true)
+	hf := filepath.Join(t.TempDir(), "M17Hosts.txt")
+	if err := os.WriteFile(hf, []byte(fmt.Sprintf("M17-M17 127.0.0.1 %d\n", refl.conn.LocalAddr().(*net.UDPAddr).Port)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := inet.NewHostfile(hf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.hostfile = hosts
+	g.inetClient.Store(nil)
+	t.Cleanup(func() {
+		if c := g.inetClient.Load(); c != nil {
+			c.Close()
+		}
+	})
+	g.startAnnouncing()
+	if err := g.setLink("M17-M17", "C", reasonStartup); err != nil {
+		t.Fatal(err)
+	}
+	waitLink(t, g, statusLinked, "M17-M17 C")
+	waitAnnounced(t, g)
+	return g, m
+}
+
+// TestRuntimeChangesAnnounced: each change made while running is spoken
+// once: a switch as "is linked to" the new reflector, with nothing about
+// the old one; an unlink as "is unlinked"; a relink from unlinked as "is
+// linked to". Unlinking again, or asking for the current link, says
+// nothing.
+func TestRuntimeChangesAnnounced(t *testing.T) {
+	g, m := switchingGateway(t, true)
+	for _, c := range []struct{ name, module, state string }{
+		{"M17-M17", "D", "M17-M17 D"},
+		{"M17-M17", "D", "M17-M17 D"}, // the current link: nothing
+		{"", "", ""},
+		{"", "", ""}, // unlinked already: nothing
+		{"M17-M17", "C", "M17-M17 C"},
+	} {
+		if err := g.setLink(c.name, c.module, reasonRemote); err != nil {
+			t.Fatal(err)
+		}
+		st := statusLinked
+		if c.state == "" {
+			st = statusUnlinked
+		}
+		waitLink(t, g, st, c.state)
+		time.Sleep(50 * time.Millisecond)
+		waitAnnounced(t, g)
+	}
+	want := []string{
+		"callsign is_linked_to m17-m17 c", // startup
+		"callsign is_linked_to m17-m17 d",
+		"callsign is_unlinked",
+		"callsign is_linked_to m17-m17 c",
+	}
+	if got := spoken(m); !slices.Equal(got, want) {
+		t.Errorf("spoke %q, want %q", got, want)
+	}
+}
+
+// TestRuntimeChangesNotAnnouncedWhenOff: with AnnounceLinks off, a switch
+// and an unlink are not spoken.
+func TestRuntimeChangesNotAnnouncedWhenOff(t *testing.T) {
+	g, m := switchingGateway(t, false)
+	if err := g.setLink("M17-M17", "D", reasonRemote); err != nil {
+		t.Fatal(err)
+	}
+	waitLink(t, g, statusLinked, "M17-M17 D")
+	if err := g.setLink("", "", reasonRemote); err != nil {
+		t.Fatal(err)
+	}
+	waitLink(t, g, statusUnlinked, "")
+	time.Sleep(100 * time.Millisecond)
+	if got := spoken(m); len(got) != 0 {
+		t.Errorf("spoke %q with AnnounceLinks off", got)
 	}
 }

@@ -79,7 +79,8 @@ func (g *Gateway) linkChanged(event, name string, module byte) {
 // than a client event. After a switch the gateway is linking, so /INFO
 // says so until the new reflector answers, and the new link's events are
 // announced even if the old link's last event was the same. After an
-// unlink it's unlinked.
+// unlink it's unlinked, and that's announced: no client event would say
+// so, since the replaced client's events are ignored.
 func (g *Gateway) linkSwitched(linked bool) {
 	g.linkMutex.Lock()
 	defer g.linkMutex.Unlock()
@@ -91,6 +92,8 @@ func (g *Gateway) linkSwitched(linked bool) {
 	}
 	g.link = statusUnlinked
 	g.lastLinkEvent = eventUnlinked
+	g.announcement = []string{"callsign", "is_unlinked"}
+	g.queueAnnouncement()
 }
 
 // eventUnlinked stands for an unlink in lastLinkEvent: not a client event.
