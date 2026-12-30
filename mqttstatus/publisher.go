@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,6 +88,13 @@ type Publisher struct {
 	mu        sync.Mutex
 	onConnect func()
 	connects  int
+	subs      []subscription // subscribed again on every connection
+}
+
+// subscription is a topic under <Name>/ the publisher listens on.
+type subscription struct {
+	topic   string // the full topic
+	handler func(payload []byte)
 }
 
 // New creates a Publisher. Nothing is sent until Start.
@@ -116,7 +124,13 @@ func New(cfg Config) (*Publisher, error) {
 			p.connects++
 			f := p.onConnect
 			reconnect := p.connects > 1
+			subs := slices.Clone(p.subs)
 			p.mu.Unlock()
+			// A clean session forgets subscriptions, so each connection
+			// subscribes again. Not in this handler, which mustn't block.
+			if len(subs) > 0 {
+				go p.subscribe(subs)
+			}
 			// The first time, the queue still holds everything published
 			// so far. After a reconnection the broker may have restarted
 			// and consumers may be new, so the state goes out again.
@@ -154,6 +168,83 @@ func (p *Publisher) OnConnect(f func()) {
 	p.mu.Lock()
 	p.onConnect = f
 	p.mu.Unlock()
+}
+
+// maxMessageLen bounds a message received on a subscribed topic; longer
+// ones are dropped.
+const maxMessageLen = 4096
+
+// Subscribe has the publisher listen on <Name>/<suffix> and call handler
+// with each message's payload, in the order the messages arrive. handler
+// runs on the MQTT client's goroutine, so it must not block: queue the
+// work and return. It may be called before or after Start, and the
+// subscription is made again each time the connection is. Retained
+// messages are ignored: a command left retained on the broker would
+// otherwise be acted on again at every connection.
+func (p *Publisher) Subscribe(suffix string, handler func(payload []byte)) {
+	s := subscription{topic: p.cfg.Name + "/" + suffix, handler: handler}
+	p.mu.Lock()
+	p.subs = append(p.subs, s)
+	p.mu.Unlock()
+	// Already connected: the connect handler has run without it.
+	// Subscribing twice to a topic is harmless.
+	// (IsConnected is also true while connecting, before the handler runs.)
+	if p.client.IsConnectionOpen() {
+		go p.subscribe([]subscription{s})
+	}
+}
+
+func (p *Publisher) subscribe(subs []subscription) {
+	for _, s := range subs {
+		t := p.client.Subscribe(s.topic, qos, func(_ mqtt.Client, m mqtt.Message) {
+			deliver(s, m.Retained(), m.Payload())
+		})
+		if err := mqtt.WaitTokenTimeout(t, subscribeWait); err != nil {
+			log.Printf("[WARN] MQTT: couldn't subscribe to %s: %v", s.topic, subscribeErr(err))
+			continue
+		}
+		if st, ok := t.(*mqtt.SubscribeToken); ok && refused(st.Result(), s.topic) {
+			log.Printf("[WARN] MQTT: the broker refused the subscription to %s; check its ACL", s.topic)
+			continue
+		}
+		log.Printf("[INFO] MQTT: listening on %s", s.topic)
+	}
+}
+
+// subscribeWait is how long a subscription may take to be answered.
+const subscribeWait = 10 * time.Second
+
+// subscribeErr words a failed subscription for the log. paho's timeout
+// error reads "context canceled", so a timeout is said plainly.
+func subscribeErr(err error) error {
+	if errors.Is(err, mqtt.TimedOut) {
+		return fmt.Errorf("no answer in %v", subscribeWait)
+	}
+	return err
+}
+
+// refused reports whether a SUBACK refused topic: MQTT 3.1.1 returns 0x80
+// for it instead of the granted QoS. The token has no error in that case.
+// (Mosquitto doesn't refuse: a topic its ACL denies is granted, and
+// nothing is delivered on it.)
+func refused(result map[string]byte, topic string) bool {
+	return result[topic] == 0x80
+}
+
+// deliver passes a received message to its handler, unless it's retained
+// or too long, with its own copy of the payload. It's called in the order
+// messages arrive (paho's default, SetOrderMatters), and calls the handler
+// directly so that order is kept: "Reflector M17-M17 C" then "Reflector"
+// must end unlinked.
+func deliver(s subscription, retained bool, payload []byte) {
+	switch {
+	case retained:
+		log.Printf("[WARN] MQTT: ignoring a retained message on %s; publish commands without retain", s.topic)
+	case len(payload) > maxMessageLen:
+		log.Printf("[WARN] MQTT: ignoring a %d-byte message on %s (at most %d)", len(payload), s.topic, maxMessageLen)
+	default:
+		s.handler(slices.Clone(payload))
+	}
 }
 
 // Start connects in the background and starts sending. It doesn't wait
