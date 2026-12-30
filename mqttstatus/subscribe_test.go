@@ -1,6 +1,7 @@
 package mqttstatus
 
 import (
+	"errors"
 	"os"
 	"slices"
 	"strconv"
@@ -86,6 +87,18 @@ func TestRefused(t *testing.T) {
 		if got := refused(c.result, topic); got != c.want {
 			t.Errorf("refused(%v) = %v, want %v", c.result, got, c.want)
 		}
+	}
+}
+
+// TestSubscribeErr: a timeout is logged as one, not as paho's "context
+// canceled"; other errors are kept.
+func TestSubscribeErr(t *testing.T) {
+	if got, want := subscribeErr(mqtt.TimedOut).Error(), "no answer in 10s"; got != want {
+		t.Errorf("timeout: %q, want %q", got, want)
+	}
+	other := errors.New("not authorized")
+	if got := subscribeErr(other); got != other {
+		t.Errorf("other error: %v, want it unchanged", got)
 	}
 }
 

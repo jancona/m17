@@ -199,8 +199,8 @@ func (p *Publisher) subscribe(subs []subscription) {
 		t := p.client.Subscribe(s.topic, qos, func(_ mqtt.Client, m mqtt.Message) {
 			deliver(s, m.Retained(), m.Payload())
 		})
-		if err := mqtt.WaitTokenTimeout(t, 10*time.Second); err != nil {
-			log.Printf("[WARN] MQTT: couldn't subscribe to %s: %v", s.topic, err)
+		if err := mqtt.WaitTokenTimeout(t, subscribeWait); err != nil {
+			log.Printf("[WARN] MQTT: couldn't subscribe to %s: %v", s.topic, subscribeErr(err))
 			continue
 		}
 		if st, ok := t.(*mqtt.SubscribeToken); ok && refused(st.Result(), s.topic) {
@@ -209,6 +209,18 @@ func (p *Publisher) subscribe(subs []subscription) {
 		}
 		log.Printf("[INFO] MQTT: listening on %s", s.topic)
 	}
+}
+
+// subscribeWait is how long a subscription may take to be answered.
+const subscribeWait = 10 * time.Second
+
+// subscribeErr words a failed subscription for the log. paho's timeout
+// error reads "context canceled", so a timeout is said plainly.
+func subscribeErr(err error) error {
+	if errors.Is(err, mqtt.TimedOut) {
+		return fmt.Errorf("no answer in %v", subscribeWait)
+	}
+	return err
 }
 
 // refused reports whether a SUBACK refused topic: MQTT 3.1.1 returns 0x80
