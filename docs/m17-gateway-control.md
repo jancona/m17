@@ -1,7 +1,5 @@
 # Controlling m17-gateway over MQTT
 
-**Status:** planned. This describes the commands ahead of the code; see [control-service.md](control-service.md).
-
 With MQTT commands on, a dashboard or script can link, relink and unlink the reflector while the gateway runs, without restarting it. The modem stays open, so RF carries on throughout. The commands are M17Gateway's remote commands, with the same replies, so one controller can drive either program.
 
 ## Turning it on
@@ -27,6 +25,8 @@ user dashboard
 topic read m17-gateway/#
 topic write m17-gateway/command
 ```
+
+With Mosquitto, check the ACL by sending `status` and waiting for the answer. Mosquitto doesn't refuse a subscription its ACL denies: it grants it and then delivers nothing on it. So with a wrong ACL the gateway still logs "listening on m17-gateway/command", and the commands just never arrive. A broker that refuses the subscription instead gets a warning in the log.
 
 ## Commands
 

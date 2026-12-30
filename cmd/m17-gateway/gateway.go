@@ -57,6 +57,7 @@ type config struct {
 	audioDir         string
 	announceLinks    bool
 	mqtt             *mqttstatus.Publisher // nil when [MQTT] Enable is off
+	mqttCommands     bool                  // [MQTT] Commands, when MQTT is on
 }
 
 // keyErr names a [Radio] key in its parse error; nil stays nil.
@@ -208,6 +209,12 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 	}
 
 	mqttPub, mqttErr := loadMQTT(cfg)
+	var mqttCommands bool
+	var mqttCommandsErr error
+	if k := cfg.Section("MQTT").Key("Commands"); mqttPub != nil && k.String() != "" {
+		mqttCommands, mqttCommandsErr = k.Bool()
+		mqttCommandsErr = keyErr("Commands", mqttCommandsErr)
+	}
 
 	// The modem's own settings, which it otherwise checks when it opens
 	var modemErr error
@@ -258,6 +265,7 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 		reflectorHostfileErr,
 		reflectorOverrideHostfileErr,
 		mqttErr,
+		mqttCommandsErr,
 		modemErr,
 	)
 
@@ -290,6 +298,7 @@ func parseConfig(cfg *ini.File, inFile string, outFile string, check bool) (conf
 		audioDir:         audioDir,
 		announceLinks:    announceLinks,
 		mqtt:             mqttPub,
+		mqttCommands:     mqttCommands,
 	}, err
 }
 
@@ -375,6 +384,9 @@ func main() {
 		log.Fatalf("[ERROR] Error creating Gateway: %v", err)
 	}
 	defer g.Close()
+	if cfg.mqtt != nil && cfg.mqttCommands {
+		cfg.mqtt.Subscribe("command", g.commandHandler(cfg.mqtt))
+	}
 	g.Run()
 }
 

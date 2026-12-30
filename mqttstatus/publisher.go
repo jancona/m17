@@ -362,6 +362,15 @@ func (p *Publisher) State(typ string, v any) {
 	p.enqueue(message{topic: p.cfg.Name + "/state/" + typ, payload: b, retain: true})
 }
 
+// Text publishes payload on <Name>/<suffix>, not retained: a reply to a
+// command, on <Name>/response.
+func (p *Publisher) Text(suffix, payload string) {
+	if p == nil {
+		return
+	}
+	p.enqueue(message{topic: p.cfg.Name + "/" + suffix, payload: []byte(payload)})
+}
+
 // logLine publishes a formatted log line on <Name>/log.
 func (p *Publisher) logLine(line string) {
 	p.enqueue(message{topic: p.cfg.Name + "/log", payload: []byte(line)})
