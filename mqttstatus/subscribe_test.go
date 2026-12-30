@@ -2,6 +2,7 @@ package mqttstatus
 
 import (
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,8 +11,9 @@ import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
-// TestDeliver: a message reaches the handler with its own copy of the
-// payload; a retained one, or one over maxMessageLen, doesn't.
+// TestDeliver: a message reaches the handler, before deliver returns, with
+// its own copy of the payload; a retained one, or one over maxMessageLen,
+// doesn't.
 func TestDeliver(t *testing.T) {
 	got := make(chan []byte, 4)
 	s := subscription{topic: "m17-gateway/command", handler: func(b []byte) { got <- b }}
@@ -23,7 +25,7 @@ func TestDeliver(t *testing.T) {
 		if string(b) != "Reflector M17-M17 C" {
 			t.Errorf("handler got %q", b)
 		}
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("message not delivered")
 	}
 	deliver(s, true, []byte("Reflector M17-M17 C"))
@@ -34,13 +36,56 @@ func TestDeliver(t *testing.T) {
 		if len(b) != maxMessageLen {
 			t.Errorf("handler got %d bytes; a retained or oversize message got through", len(b))
 		}
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("a message of exactly maxMessageLen wasn't delivered")
 	}
 	select {
 	case b := <-got:
 		t.Errorf("unexpected message of %d bytes", len(b))
-	case <-time.After(100 * time.Millisecond):
+	default:
+	}
+}
+
+// TestDeliverInOrder: messages reach the handler in the order they're
+// delivered, so the last command wins.
+func TestDeliverInOrder(t *testing.T) {
+	var got []string
+	s := subscription{topic: "m17-gateway/command", handler: func(b []byte) { got = append(got, string(b)) }}
+	var want []string
+	for i := range 200 {
+		m := "Reflector M17-M17 C"
+		if i%2 == 1 {
+			m = "Reflector"
+		}
+		m += " " + strconv.Itoa(i)
+		want = append(want, m)
+		deliver(s, false, []byte(m))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("handler got the messages out of order or not at all: first difference at %d", firstDiff(got, want))
+	}
+}
+
+func firstDiff(a, b []string) int {
+	for i := range min(len(a), len(b)) {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return min(len(a), len(b))
+}
+
+// TestRefused: a SUBACK of 0x80 for the topic is a refusal; a granted QoS
+// isn't.
+func TestRefused(t *testing.T) {
+	topic := "m17-gateway/command"
+	for _, c := range []struct {
+		result map[string]byte
+		want   bool
+	}{{map[string]byte{topic: 0x80}, true}, {map[string]byte{topic: 2}, false}, {map[string]byte{topic: 0}, false}} {
+		if got := refused(c.result, topic); got != c.want {
+			t.Errorf("refused(%v) = %v, want %v", c.result, got, c.want)
+		}
 	}
 }
 
@@ -111,7 +156,7 @@ func TestSubscribeBroker(t *testing.T) {
 	p.Start()
 	t.Cleanup(p.Close)
 	deadline := time.Now().Add(5 * time.Second)
-	for !p.client.IsConnected() && time.Now().Before(deadline) {
+	for !p.client.IsConnectionOpen() && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	time.Sleep(300 * time.Millisecond) // the subscription is made after connecting
@@ -124,7 +169,7 @@ func TestSubscribeBroker(t *testing.T) {
 	kick.Disconnect(100)
 	time.Sleep(200 * time.Millisecond)
 	deadline = time.Now().Add(30 * time.Second)
-	for !p.client.IsConnected() && time.Now().Before(deadline) {
+	for !p.client.IsConnectionOpen() && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	time.Sleep(500 * time.Millisecond)
