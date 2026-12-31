@@ -205,3 +205,17 @@ func hostname() string {
 	h, _ := os.Hostname()
 	return h
 }
+
+// TestText: a reply goes on <Name>/<suffix>, not retained.
+func TestText(t *testing.T) {
+	p, err := New(testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Text("response", "m17:conn")
+	got := p.Drain()
+	want := []Message{{Topic: p.cfg.Name + "/response", Payload: "m17:conn"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("queued %+v, want %+v", got, want)
+	}
+}

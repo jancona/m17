@@ -58,6 +58,10 @@ Level=INFO
 ; Seconds
 ;Keepalive=60
 ;Name=m17-gateway
+; Take M17Gateway's link commands on <Name>/command, answering on
+; <Name>/response (see docs/m17-gateway-control.md). Restrict who may
+; publish there in the broker's ACL.
+;Commands=false
 ; Lowest log level sent to <Name>/log: NONE, ERROR, WARN, INFO or DEBUG
 ;LogLevel=INFO
 
