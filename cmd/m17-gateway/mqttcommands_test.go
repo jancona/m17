@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -218,4 +219,18 @@ func TestCommandsBroker(t *testing.T) {
 	reply("m17:disc")
 	send("host")
 	reply(`m17:"NONE"`)
+}
+
+// TestCommandLogQuoted: a line break inside a command doesn't reach the
+// log unquoted.
+func TestCommandLogQuoted(t *testing.T) {
+	g, _ := requestGateway(t)
+	logs := &logBuffer{}
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	g.command("Reflector M17-AAA\n[ERROR] fake C")
+	waitLink(t, g, statusUnlinked, "")
+	if s := logs.String(); strings.Contains(s, "\n[ERROR] fake") {
+		t.Errorf("a line break from the command reached the log:\n%s", s)
+	}
 }
