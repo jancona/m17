@@ -67,7 +67,7 @@ func (g *Gateway) remoteLink(arg string) {
 		g.requestLink("", "", reasonRemote) // never refused
 		return
 	}
-	log.Printf("[INFO] MQTT: link to %s requested", reflectorName(name, moduleByte(module)))
+	log.Printf("[INFO] MQTT: link to %q requested", strings.TrimSpace(arg))
 	err := errBadReflector
 	if module != "" {
 		err = g.requestLink(name, module, reasonRemote)

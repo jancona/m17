@@ -1,6 +1,6 @@
 # Link control for m17-gateway: design
 
-**Status:** proposal. The commands are described in [m17-gateway-control.md](m17-gateway-control.md).
+**Status:** implemented (#64, #70, #73–#77). The commands are described in [m17-gateway-control.md](m17-gateway-control.md).
 
 ## Problem
 
